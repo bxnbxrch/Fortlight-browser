@@ -7,12 +7,13 @@ export const LEVEL_H = 3.5;   // build grid level height (m)
 export const PLAYER_R = 0.4;  // character collision radius
 
 export const QUALITY = {
-  low:    { label: 'Low',    pixelRatio: 0.8, aa: false, shadows: false, shadowSize: 0,    terrainSeg: 160, trees: 520,  rocks: 26, grass: 0,    view: 280, bots: 14, clouds: 8 },
-  medium: { label: 'Medium', pixelRatio: 1,   aa: false, shadows: true,  shadowSize: 1024, terrainSeg: 200, trees: 850,  rocks: 42, grass: 2500, view: 340, bots: 20, clouds: 14 },
-  high:   { label: 'High',   pixelRatio: Math.min(window.devicePixelRatio || 1, 1.5), aa: true, shadows: true, shadowSize: 2048, terrainSeg: 256, trees: 1300, rocks: 64, grass: 6000, view: 480, bots: 24, clouds: 20, pbr: true },
+  // Low: for weak laptops and phones. Lower render resolution, coarser terrain, fewer objects, no shadows/clouds.
+  low:    { label: 'Low',    pixelRatio: 0.7, aa: false, shadows: false, shadowSize: 0,    terrainSeg: 128, trees: 380,  rocks: 16, view: 230, bots: 12, clouds: 0, rockKeep: 0.07 },
+  medium: { label: 'Medium', pixelRatio: 1,   aa: false, shadows: true,  shadowSize: 1024, terrainSeg: 200, trees: 850,  rocks: 42, view: 340, bots: 20, clouds: 14 },
+  high:   { label: 'High',   pixelRatio: Math.min(window.devicePixelRatio || 1, 1.5), aa: true, shadows: true, shadowSize: 2048, terrainSeg: 256, trees: 1300, rocks: 64, view: 480, bots: 24, clouds: 20, pbr: true },
   // Ultra: native resolution up to 4K, 2K PBR textures, reflective water, AO + bloom + SMAA. For high-end GPUs.
-  ultra:  { label: 'Ultra',  pixelRatio: Math.min(window.devicePixelRatio || 1, 2), aa: false, shadows: true, shadowSize: 4096, shadowBox: 70, terrainSeg: 384, trees: 2200, rocks: 110, grass: 16000, view: 900, bots: 24, clouds: 28,
-            pbr: true, texRes: '2k', reflections: true, post: true, rockKeep: 0.6 },
+  ultra:  { label: 'Ultra',  pixelRatio: Math.min(window.devicePixelRatio || 1, 2), aa: false, shadows: true, shadowSize: 4096, shadowBox: 70, terrainSeg: 384, trees: 2200, rocks: 110, view: 900, bots: 24, clouds: 28,
+            pbr: true, texRes: '2k', reflections: true, post: true, rockKeep: 0.6, bladeGrass: true },
 };
 
 // Poly Haven assets are CC0. The soldier (with Mixamo animations) ships with the three.js examples.

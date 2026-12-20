@@ -413,12 +413,8 @@ export function noBackfaceFlip(mat) {
 // pull the scanned ground colour toward a healthy green; used by both the terrain and the blades
 const GRASS_TINT = 'vec3(0.86, 1.04, 0.70)';
 const grassGreen = (c) => `mix(${c} * ${GRASS_TINT}, vec3(0.13, 0.23, 0.05), 0.5)`;
-const GRASS_LOD = { // near: [spacing m, radius m, segments]   far: [spacing m, radius m]
-  Low:    { near: [0.34, 14, 2], far: [1.0, 45] },
-  Medium: { near: [0.24, 22, 3], far: [0.75, 75] },
-  High:   { near: [0.18, 28, 4], far: [0.6, 105] },
-  Ultra:  { near: [0.15, 34, 4], far: [0.5, 150] },
-};
+// Ultra only: near: [spacing m, radius m, segments]   far: [spacing m, radius m]
+const GRASS_LOD = { near: [0.12, 38, 5], far: [0.4, 170] };
 const grassMats = [];
 function bladeGeometry(segs, count) {
   const pos = [], idx = [];
@@ -548,7 +544,8 @@ function grassLayer(scene, q, lod, far, data) {
   grassMats.push(mat);
 }
 function buildGrass(scene, q) {
-  const lod = GRASS_LOD[q.label] || GRASS_LOD.Medium;
+  if (!q.bladeGrass) return; // too heavy for Low/Medium/High; their ground texture carries the look
+  const lod = GRASS_LOD;
   const data = { h: terrainDataTexture(), mask: grassMaskTexture() };
   grassLayer(scene, q, lod, false, data);
   grassLayer(scene, q, lod, true, data);
