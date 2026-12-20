@@ -156,7 +156,7 @@ function buildTerrain(scene, q) {
         vec3 cg = ${grassGreen('mix(texture2D(tG, vTUv * 0.12).rgb, texture2D(tG, vTUv * 0.023).rgb, 0.5)')};
         vec3 cr = mix(texture2D(tR, vTUv * 0.07).rgb, texture2D(tR, vTUv * 0.016).rgb, 0.4);
         vec3 cs = texture2D(tS, vTUv * 0.09).rgb;
-        diffuseColor.rgb *= cg * vSplat.x + cr * vSplat.y + cs * vSplat.z;`);
+${q.bladeGrass ? '        cg *= mix(0.55, 1.0, smoothstep(40.0, 170.0, distance(vTUv, cameraPosition.xz))); // shaded soil under the blade field\n' : ''}        diffuseColor.rgb *= cg * vSplat.x + cr * vSplat.y + cs * vSplat.z;`);
   };
   const mesh = new THREE.Mesh(geo, mat);
   mesh.receiveShadow = q.shadows;
@@ -168,8 +168,15 @@ function buildTerrain(scene, q) {
 function buildSky(scene, q) {
   const sky = new Sky(); sky.scale.setScalar(10000); scene.add(sky);
   const u = sky.material.uniforms;
-  u.turbidity.value = 4.5; u.rayleigh.value = 1.3; u.mieCoefficient.value = 0.004; u.mieDirectionalG.value = 0.82;
-  const sun = new V3().setFromSphericalCoords(1, THREE.MathUtils.degToRad(50), THREE.MathUtils.degToRad(135));
+  // three's Sky is calibrated for exposure ~0.5; our scene runs at 0.85, which bleached the sky white.
+  // Dim only the visible sky dome (the lighting environment keeps full strength).
+  const skyFrag = 'gl_FragColor = vec4( retColor, 1.0 );';
+  if (sky.material.fragmentShader.includes(skyFrag)) {
+    sky.material.uniforms.skyGain = { value: 0.55 };
+    sky.material.fragmentShader = 'uniform float skyGain;\n' + sky.material.fragmentShader.replace(skyFrag, 'gl_FragColor = vec4( retColor * skyGain, 1.0 );');
+  }
+  u.turbidity.value = 2.6; u.rayleigh.value = 2.2; u.mieCoefficient.value = 0.0035; u.mieDirectionalG.value = 0.86;
+  const sun = new V3().setFromSphericalCoords(1, THREE.MathUtils.degToRad(56), THREE.MathUtils.degToRad(135));
   u.sunPosition.value.copy(sun);
   G.sunDir = sun.clone();
   G.sky = sky;
@@ -177,15 +184,15 @@ function buildSky(scene, q) {
   if (q.pbr && G.renderer) {
     // image-based lighting: bake the sky into an environment map for realistic PBR reflections
     const envScene = new THREE.Scene(); const envSky = new Sky(); envSky.scale.setScalar(1000);
-    for (const k in u) envSky.material.uniforms[k].value = u[k].value;
+    for (const k in u) if (envSky.material.uniforms[k]) envSky.material.uniforms[k].value = u[k].value;
     envScene.add(envSky);
     const pm = new THREE.PMREMGenerator(G.renderer);
     scene.environment = pm.fromScene(envScene).texture;
     pm.dispose();
     scene.environmentIntensity = 0.55; // r163+; harmless on r160
   }
-  scene.add(new THREE.HemisphereLight(0xd6e8ff, 0x5a6040, q.pbr ? 0.6 : 1.15));
-  const dl = new THREE.DirectionalLight(0xfff1dc, 2.6);
+  scene.add(new THREE.HemisphereLight(0xc8dcff, 0x4d5536, q.pbr ? 0.6 : 1.1));
+  const dl = new THREE.DirectionalLight(0xffe9cc, 2.8);
   dl.position.copy(sun).multiplyScalar(100);
   if (q.shadows) {
     dl.castShadow = true;
@@ -195,27 +202,40 @@ function buildSky(scene, q) {
   }
   scene.add(dl); scene.add(dl.target);
   G.sunLight = dl;
-  scene.fog = new THREE.Fog(0xc4d6e4, q.view * 0.35, q.view);
+  scene.fog = new THREE.Fog(0xa9c2dc, q.view * 0.35, q.view);
   G.fogBase = [q.view * 0.35, q.view];
 
-  // a few soft cloud sprites
-  const c = document.createElement('canvas'); c.width = c.height = 128;
-  const g = c.getContext('2d');
-  for (let i = 0; i < 14; i++) {
-    const x = 30 + Math.random() * 68, y = 50 + Math.random() * 28, r = 18 + Math.random() * 22;
-    const gr = g.createRadialGradient(x, y, 0, x, y, r);
-    gr.addColorStop(0, 'rgba(255,255,255,0.55)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
-    g.fillStyle = gr; g.fillRect(0, 0, 128, 128);
-  }
-  const ct = new THREE.CanvasTexture(c); ct.colorSpace = THREE.SRGBColorSpace;
-  const cm = new THREE.SpriteMaterial({ map: ct, fog: false, depthWrite: false, transparent: true, opacity: 0.85 });
+  // cumulus clouds: several cloud textures with bright tops and grey bases, kept high and toward the horizon
+  const cloudTex = (seed) => {
+    const c = document.createElement('canvas'); c.width = 256; c.height = 128;
+    const g = c.getContext('2d'); const R = rng(seed);
+    const puffs = [];
+    for (let i = 0; i < 22; i++) {
+      const x = 40 + R() * 176, r = 14 + R() * 26 * (1 - Math.abs(x - 128) / 150);
+      puffs.push([x, 92 - r * (0.4 + R() * 0.6), r]);
+    }
+    for (const [x, y, r] of puffs) { // grey underside pass
+      const gr = g.createRadialGradient(x, y + r * 0.35, 0, x, y + r * 0.35, r);
+      gr.addColorStop(0, 'rgba(178,188,204,0.9)'); gr.addColorStop(1, 'rgba(178,188,204,0)');
+      g.fillStyle = gr; g.beginPath(); g.arc(x, y + r * 0.35, r, 0, 7); g.fill();
+    }
+    for (const [x, y, r] of puffs) { // sunlit tops
+      const gr = g.createRadialGradient(x - r * 0.2, y - r * 0.3, 0, x, y, r);
+      gr.addColorStop(0, 'rgba(255,255,255,0.95)'); gr.addColorStop(0.6, 'rgba(244,247,252,0.7)'); gr.addColorStop(1, 'rgba(240,244,250,0)');
+      g.fillStyle = gr; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill();
+    }
+    const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+  };
+  const cmats = [0, 1, 2].map(i => new THREE.SpriteMaterial({ map: cloudTex(900 + i), fog: false, depthWrite: false, transparent: true, opacity: 0.92 }));
   const R = rng(4242);
   G.clouds = [];
   for (let i = 0; i < q.clouds; i++) {
-    const s = new THREE.Sprite(cm);
-    const a = R() * Math.PI * 2, d = 80 + R() * 380;
-    s.position.set(Math.cos(a) * d, 170 + R() * 60, Math.sin(a) * d);
-    s.scale.set(160 + R() * 140, 70 + R() * 40, 1);
+    const s = new THREE.Sprite(cmats[i % 3]);
+    // stay inside the camera's far plane (view * 1.7) on every preset
+    const a = R() * Math.PI * 2, d = q.view * (0.45 + R() * 0.85);
+    const w = q.view * (0.35 + R() * 0.3);
+    s.position.set(Math.cos(a) * d, 180 + R() * q.view * 0.25, Math.sin(a) * d);
+    s.scale.set(w, w * 0.5, 1);
     scene.add(s); G.clouds.push(s);
   }
 }
@@ -509,7 +529,7 @@ const GRASS_VERT_MAIN = /* glsl */`
         // colour from the ground texture under the blade (same blend as the terrain shader)
         vec3 ground = ${grassGreen('mix(textureLod(gTex, root * 0.12, 4.0).rgb, textureLod(gTex, root * 0.023, 2.0).rgb, 0.5)')};
         ground = mix(ground, ground * vec3(1.15, 1.0, 0.6), clump * 0.35);
-        vec3 base = ground * mix(0.5, 0.85, gFar), tip = ground * vec3(1.2, 1.35, 1.0);
+        vec3 base = ground * mix(0.5, 0.85, gFar), tip = ground * vec3(1.1, 1.42, 0.92);
         vGCol = mix(base, tip, smoothstep(0.0, 1.0, t)) * (0.88 + 0.24 * r3);
       }
     }
@@ -756,14 +776,14 @@ function buildBuildings(scene, q) {
   const pbr = q.pbr;
   const mats = {
     planks: surfaceMat('planks', '#8a6a48'),
-    plaster: surfaceMat('plaster', '#d8d2c4', { roughness: 0.95 }),
+    plaster: surfaceMat('plaster', '#d8d2c4', { roughness: 0.95, color: 0xcfc5b2 }),
     brick: surfaceMat('brick', '#8b4a3a', { roughness: 0.9 }),
     roof: surfaceMat('roof', '#6b3a2e', { roughness: 0.8 }),
     concrete: surfaceMat('concrete', '#9a9a96', { roughness: 0.95 }),
     metal: surfaceMat('metal', '#7d8790', { color: 0xb8c4cc, roughness: 0.45, metalness: 0.7 }),
     glass: pbr ? new THREE.MeshStandardMaterial({ color: 0x1a2630, roughness: 0.05, metalness: 0.9 })
                : new THREE.MeshPhongMaterial({ color: 0x1d2b36, specular: 0x8fb4cc, shininess: 120 }),
-    trim: pbr ? new THREE.MeshStandardMaterial({ color: 0xe8e4da, roughness: 0.7 }) : new THREE.MeshLambertMaterial({ color: 0xe8e4da }),
+    trim: pbr ? new THREE.MeshStandardMaterial({ color: 0xc9c3b6, roughness: 0.7 }) : new THREE.MeshLambertMaterial({ color: 0xc9c3b6 }),
     door: surfaceMat('planks', '#5a4030', { color: 0x8a6a55 }),
   };
   for (const k in bucket) {
