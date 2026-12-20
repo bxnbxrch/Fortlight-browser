@@ -1,6 +1,6 @@
 // Gameplay: player, camera, combat, bots, building, loot, storm and two-player co-op.
 import * as THREE from 'three';
-import { G, WEAPONS, CONSUMABLES, RARITY, BOT_NAMES, STORM_PHASES, CELL, LEVEL_H, PLAYER_R, WORLD, rng, clamp, lerp } from './config.js';
+import { G, WEAPONS, CONSUMABLES, RARITY, BOT_NAMES, STORM_PHASES, CELL, LEVEL_H, CONE_H, PLAYER_R, WORLD, rng, clamp, lerp } from './config.js';
 import { terrainHeight, groundHeight, resolveCollisions, raycast, setTreeAlive, glowTexture, POIS, updateGrass, ensureTex, rampHeight, surfaceMat } from './world.js';
 import { CharacterModel, makeItemModel } from './characters.js';
 import * as UI from './ui.js';
@@ -121,7 +121,7 @@ function onNet(m) {
     case 'st': {
       ensureRemote(); const r = G.remote;
       r.target.fromArray(m.p); if (!r.alive && m.al) r.pos.copy(r.target);
-      r.yaw = m.y; r.pitch = m.pi; r.anim = m.a; r.alive = m.al; r.skydive = m.sk;
+      r.yaw = m.y; r.pitch = m.pi; r.anim = m.a; r.alive = m.al; r.skydive = m.sk; r.onBarge = m.ob;
       r.model.setWeapon(m.w, m.r); r.model.root.visible = G.match && G.match.running;
       break;
     }
@@ -147,7 +147,7 @@ function onNet(m) {
 function newPlayer() {
   return {
     name: 'You', pos: new V3(), vel: new V3(), yaw: 0, pitch: 0, onGround: false, hp: 100, shield: 0, alive: true, kills: 0,
-    skydive: false, glider: false, swimming: false,
+    skydive: false, glider: false, swimming: false, onBarge: false,
     inv: [{ kind: 'weapon', key: 'pickaxe', rarity: 0 }, null, null, null, null, null], slot: 0,
     ammo: { light: 0, medium: 0, heavy: 0, shells: 0 }, mats: 150,
     build: null, aimT: 0, nextFire: 0, reload: null, use: null, bloom: 0, swing: 0, faceYaw: 0, lastShotT: -10, deathT: 0,
@@ -175,7 +175,74 @@ export function initGame() {
   // build ghost
   G.ghost = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: 0x5ad0ff, transparent: true, opacity: 0.35, depthWrite: false }));
   G.ghost.visible = false; G.scene.add(G.ghost);
+  G.ghostCone = new THREE.Mesh(coneGeometry(), G.ghost.material);
+  G.ghostCone.visible = false; G.scene.add(G.ghostCone);
   G.pieceMat = surfaceMat('build', '#8a6a48');
+  G.barge = { mesh: makeSkybarge(), active: false };
+  G.barge.mesh.visible = false; G.scene.add(G.barge.mesh);
+  // harvesting weak spot: an amber ring that doubles damage and materials when hit
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.13, 0.22, 28),
+    new THREE.MeshBasicMaterial({ color: 0xffb238, transparent: true, opacity: 0.95, depthTest: false, fog: false, side: THREE.DoubleSide }));
+  ring.renderOrder = 10; ring.visible = false; G.scene.add(ring);
+  G.weak = { mesh: ring, ref: null, t: 0 };
+}
+
+// ---------------------------------------------------------------- Skybarge (the drop airship)
+function makeSkybarge() {
+  const g = new THREE.Group();
+  const lam = (c) => (G.q.pbr ? new THREE.MeshStandardMaterial({ color: c, roughness: 0.6 }) : new THREE.MeshLambertMaterial({ color: c }));
+  // striped canvas envelope in the game's amber/teal colours
+  const c = document.createElement('canvas'); c.width = 256; c.height = 64; const x = c.getContext('2d');
+  for (let i = 0; i < 8; i++) { x.fillStyle = i % 2 ? '#ffb238' : '#f4ead8'; x.fillRect(i * 32, 0, 32, 64); }
+  x.fillStyle = '#39e0c6'; x.fillRect(0, 28, 256, 8);
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+  const envMat = G.q.pbr ? new THREE.MeshStandardMaterial({ map: tex, roughness: 0.55 }) : new THREE.MeshLambertMaterial({ map: tex });
+  const env = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 16), envMat);
+  env.scale.set(6.5, 6, 17); env.position.y = 7; g.add(env);
+  // tail fins
+  const finMat = lam(0x1f7f72);
+  for (let i = 0; i < 4; i++) {
+    const fin = new THREE.Mesh(new THREE.BoxGeometry(0.25, 4.2, 4.5), finMat);
+    const a = i * Math.PI / 2; fin.position.set(Math.sin(a) * 4.2, 7 + Math.cos(a) * 4.2, -14.5); fin.rotation.z = -a; g.add(fin);
+  }
+  // wooden gondola hanging underneath, with a rail and lanterns
+  const wood = surfaceMat('planks', '#8a6a48');
+  const hull = new THREE.Mesh(new THREE.BoxGeometry(4, 1.6, 10), wood); hull.position.y = -1.4; g.add(hull);
+  const keel = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 2, 2.2, 4, 1), wood); keel.rotation.set(-Math.PI / 2, Math.PI / 4, 0); keel.position.set(0, -1.4, 6.1); g.add(keel);
+  const rail = lam(0x5a3d26);
+  for (const sx of [-1.9, 1.9]) { const r = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, 10), rail); r.position.set(sx, -0.1, 0); g.add(r); }
+  const rope = lam(0x3a2c20);
+  for (const [sx, sz] of [[-1.8, -4.5], [1.8, -4.5], [-1.8, 4.5], [1.8, 4.5], [-1.8, 0], [1.8, 0]]) {
+    const r = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 2.6, 4), rope); r.position.set(sx * 1.25, 1.2, sz); r.rotation.z = sx * 0.12; g.add(r);
+  }
+  const lamp = new THREE.MeshBasicMaterial({ color: 0xffc865 });
+  for (const sz of [-4.6, 4.6]) { const l = new THREE.Mesh(new THREE.SphereGeometry(0.22, 8, 6), lamp); l.position.set(0, -0.2, sz); g.add(l); }
+  // propeller at the stern
+  const prop = new THREE.Group(); prop.position.set(0, -1.4, -5.4); g.add(prop);
+  for (let i = 0; i < 3; i++) { const b = new THREE.Mesh(new THREE.BoxGeometry(0.35, 2.6, 0.08), rail); b.rotation.z = i * Math.PI * 2 / 3; b.position.y = 0; prop.add(b); }
+  g.userData.prop = prop;
+  g.traverse(o => { if (o.isMesh) o.castShadow = false; });
+  return g;
+}
+function bargePos(t, out = new V3()) {
+  const b = G.barge, k = clamp((t - b.t0) / b.dur, 0, 1);
+  return out.copy(b.a).lerp(b.b, k);
+}
+function updateBarge(dt) {
+  const b = G.barge; if (!b.active) return;
+  const k = (G.time - b.t0) / b.dur;
+  bargePos(G.time, b.mesh.position);
+  b.mesh.position.y += Math.sin(G.time * 0.8) * 0.6;
+  b.mesh.rotation.z = Math.sin(G.time * 0.6) * 0.03;
+  b.mesh.userData.prop.rotation.z += dt * 14;
+  if (k >= 1) { b.active = false; b.mesh.visible = false; }
+}
+function leaveBarge(P, auto) {
+  P.onBarge = false; P.skydive = true; P.glider = false;
+  P.pos.y -= 3.5;
+  P.vel.copy(G.barge.dir).multiplyScalar(G.barge.speed * 0.35); P.vel.y = -4;
+  UI.toast(auto ? 'Last stop! Everyone off.' : 'Jumped! Steer toward a landing spot.');
+  sfx('build', 0.6);
 }
 
 function resetMatch() {
@@ -208,19 +275,27 @@ export function startMatch(seed) {
   G.matchSeed = seed;
   G.match = { running: true, over: false, start: G.time, endAt: 0 };
   const R = rng(seed);
-  // drop in from the sky
-  const P = G.player;
-  const a = R() * Math.PI * 2, d = 60 + R() * 140;
-  P.pos.set(Math.cos(a) * d + (isGuest() ? 12 : 0), 170, Math.sin(a) * d);
-  P.yaw = Math.atan2(P.pos.x, P.pos.z); // face the island center
-  P.skydive = true; P.glider = false; P.vel.set(0, 0, 0);
+  // everyone boards the Skybarge, which crosses the island on a random line
+  const P = G.player, b = G.barge;
+  const ang = R() * Math.PI * 2, off = (R() - 0.5) * 220;
+  const dir = new V3(Math.cos(ang), 0, Math.sin(ang)), side = new V3(-dir.z, 0, dir.x);
+  b.dir = dir; b.speed = 24;
+  b.a = side.clone().multiplyScalar(off).addScaledVector(dir, -WORLD.half * 1.15).setY(190);
+  b.b = side.clone().multiplyScalar(off).addScaledVector(dir, WORLD.half * 1.15).setY(190);
+  b.t0 = G.time; b.dur = b.a.distanceTo(b.b) / b.speed;
+  b.active = true; b.mesh.visible = true;
+  b.mesh.rotation.set(0, Math.atan2(dir.x, dir.z), 0);
+  updateBarge(0);
+  P.onBarge = true; P.skydive = false; P.glider = false; P.vel.set(0, 0, 0);
+  P.pos.copy(b.mesh.position).add(new V3(isGuest() ? 1 : -1, -1, 0));
+  P.yaw = Math.atan2(-dir.x, -dir.z) + 0.6; P.pitch = -0.25;
   P.model.root.visible = true;
   P.model.setWeapon('pickaxe');
   spawnBots(seed);
   spawnFloorLoot(seed);
   initStorm(seed);
   UI.showHUD();
-  UI.toast(document.body.classList.contains('touch') ? 'Drop in! Tap JUMP to open the glider early.' : 'Drop in! Space opens the glider early.');
+  UI.toast(document.body.classList.contains('touch') ? 'All aboard the Skybarge! Tap JUMP to leap off.' : 'All aboard the Skybarge! Press Space to jump.');
 }
 
 function endMatch(win) {
@@ -357,12 +432,17 @@ function playerFire() {
   if (G.time < P.nextFire) return;
   if (w.kind === 'melee') {
     P.nextFire = G.time + 1 / w.rate; P.swing = 1;
-    const origin = P.pos.clone().add(new V3(0, 1.5, 0)), d = camDir();
+    // swing toward what the crosshair is on (the camera sits over the shoulder, so aim from the camera first)
+    const origin = P.pos.clone().add(new V3(0, 1.5, 0)), cd = camDir(), camPos = G.camera.position;
+    const aim = raycast(camPos.clone().addScaledVector(cd, camPos.distanceTo(origin)), cd, w.range + 1, shootTargets());
+    const d = aim.point.clone().sub(origin).normalize();
     const hit = raycast(origin, d, w.range, shootTargets());
+    const harvest = hit.type === 'tree' || hit.type === 'crate' || hit.type === 'building' || hit.type === 'rock';
+    const crit = harvest && weakSpotHit(hit, d);
     if (hit.type === 'tree') {
-      const t = hit.ref; t.hp -= 25; P.mats = Math.min(999, P.mats + 12); sfx('chop', 1); puff(hit.point, 0xc9a26b, 0.5);
-      if (t.hp <= 0) { setTreeAlive(t, false); send({ t: 'tree', i: t.id }); }
-    } else if (hit.type === 'crate' || hit.type === 'building') { P.mats = Math.min(999, P.mats + 4); sfx('chop', 0.8); puff(hit.point, 0xcccccc, 0.4); }
+      const t = hit.ref; t.hp -= crit ? 50 : 25; gainMats(P, crit ? 24 : 12, crit); sfx('chop', crit ? 1.3 : 1); puff(hit.point, 0xc9a26b, crit ? 0.9 : 0.5);
+      if (t.hp <= 0) { setTreeAlive(t, false); send({ t: 'tree', i: t.id }); G.weak.ref = null; G.weak.mesh.visible = false; }
+    } else if (harvest) { gainMats(P, crit ? 12 : 5, crit); sfx('chop', crit ? 1.1 : 0.8); puff(hit.point, crit ? 0xffd27a : 0xcccccc, crit ? 0.7 : 0.4); }
     else if (hit.type === 'piece') { damagePiece(hit.ref, 50); sfx('chop', 1); }
     else if (hit.type === 'char') hitChar(hit.ref, w.dmg, false, hit.point);
     return;
@@ -399,6 +479,28 @@ function playerFire() {
   P.pitch = clamp(P.pitch + w.recoil * (0.6 + Math.random() * 0.4), -1.3, 1.3);
   P.yaw += (Math.random() - 0.5) * w.recoil * 0.4;
   if (it.inMag <= 0) startReload();
+}
+
+// Harvesting weak spot: after the first swing at something, a ring appears near the impact. Hitting the ring
+// doubles damage and materials and moves it; it fades if you stop harvesting.
+function weakSpotHit(hit, dir) {
+  const W = G.weak, inside = W.ref === hit.ref && W.mesh.visible && W.mesh.position.distanceTo(hit.point) < 0.42;
+  if (W.ref !== hit.ref || inside || !W.mesh.visible) {
+    // place (or move) the ring on the surface near the impact, facing the player
+    // trunks are thin, so keep the ring near the middle sideways and move it mostly up/down
+    const up = new V3(0, 1, 0), side = new V3().crossVectors(dir, up).normalize();
+    const sideMax = hit.type === 'tree' ? Math.min(0.2, (hit.ref.r || 0.3) * 0.5) : 0.5;
+    const sx = (Math.random() * 2 - 1) * sideMax, sy = (Math.random() < 0.5 ? -1 : 1) * (0.3 + Math.random() * 0.35);
+    W.mesh.position.copy(hit.point).addScaledVector(dir, -0.04).addScaledVector(side, sx).addScaledVector(up, sy);
+    W.mesh.lookAt(W.mesh.position.clone().sub(dir));
+    W.mesh.visible = true; W.ref = hit.ref;
+  }
+  W.t = G.time;
+  return inside;
+}
+function gainMats(P, n, crit) {
+  const add = Math.min(999 - P.mats, n); P.mats += add;
+  if (add > 0) UI.damageNumber(G.weak.mesh.visible ? G.weak.mesh.position.clone() : P.pos.clone().add(new V3(0, 2, 0)), '+' + add, crit);
 }
 
 function hitChar(ent, dmg, head, point) {
@@ -479,7 +581,7 @@ function checkVictory() {
 }
 
 // ---------------------------------------------------------------- building
-const PIECE_HP = { wall: 150, floor: 140, ramp: 140 };
+const PIECE_HP = { wall: 150, floor: 140, ramp: 140, cone: 140 };
 const DIRS = { E: [1, 0], W: [-1, 0], S: [0, 1], N: [0, -1] };
 const RAMP_ROT = { N: 0, E: -Math.PI / 2, W: Math.PI / 2, S: Math.PI };
 const COST = 10;
@@ -521,7 +623,7 @@ function buildTarget(type, ent = G.player) {
   const pitch = ent.pitch || 0;
   if (type === 'wall') return { type, cx: pcx, cz: pcz, y0: base + (pitch > 0.55 ? LEVEL_H : 0), dir };
   const [sx, sz] = DIRS[dir];
-  if (type === 'floor') return { type, cx: pcx + sx, cz: pcz + sz, y0: base + (pitch > 0.35 ? LEVEL_H : 0), dir };
+  if (type === 'floor' || type === 'cone') return { type, cx: pcx + sx, cz: pcz + sz, y0: base + (pitch > 0.35 ? LEVEL_H : 0), dir };
   return { type, cx: pcx + sx, cz: pcz + sz, y0: base, dir };
 }
 
@@ -533,6 +635,7 @@ function pieceTransform(type, cx, cz, y0, dir) {
     return { pos: new V3(cx * CELL + CELL / 2, y0 + LEVEL_H / 2, ez * CELL), size: new V3(CELL, LEVEL_H, 0.25) };
   }
   if (type === 'floor') return { pos: new V3(cx * CELL + CELL / 2, y0 - 0.125, cz * CELL + CELL / 2), size: new V3(CELL, 0.25, CELL) };
+  if (type === 'cone') return { pos: new V3(cx * CELL + CELL / 2, y0 + CONE_H / 2, cz * CELL + CELL / 2), size: new V3(CELL, CONE_H, CELL) };
   const L = Math.hypot(CELL, LEVEL_H);
   return { pos: new V3(cx * CELL + CELL / 2, y0 + LEVEL_H / 2, cz * CELL + CELL / 2), size: new V3(CELL, 0.25, L), rotY: RAMP_ROT[dir], tilt: Math.atan2(LEVEL_H, CELL) };
 }
@@ -545,7 +648,15 @@ function pieceValid(t) {
 }
 
 const boxGeoCache = {};
+function coneGeometry() { // square pyramid filling one build cell
+  if (boxGeoCache.cone) return boxGeoCache.cone;
+  const g = new THREE.ConeGeometry(CELL / Math.SQRT2, CONE_H, 4, 1);
+  g.rotateY(Math.PI / 4);
+  const uv = g.attributes.uv; for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * 2, uv.getY(i));
+  return (boxGeoCache.cone = g);
+}
 function pieceGeometry(type, size) {
+  if (type === 'cone') return coneGeometry();
   const k = type + size.x + size.y + size.z;
   if (boxGeoCache[k]) return boxGeoCache[k];
   const g = new THREE.BoxGeometry(size.x, size.y, size.z);
@@ -566,7 +677,10 @@ export function placePiece(type, cx, cz, y0, dir, owner, broadcast = true) {
   obj.position.copy(tr.pos);
   G.scene.add(obj);
   const p = { key, type, cx, cz, y0, dir, hp: PIECE_HP[type], maxHp: PIECE_HP[type], mesh: obj, mat: mesh.material };
-  if (type === 'ramp') {
+  if (type === 'cone') {
+    p.ramp = { piece: p, cone: true, cx: tr.pos.x, cz: tr.pos.z, y0, minX: cx * CELL, maxX: cx * CELL + CELL, minZ: cz * CELL, maxZ: cz * CELL + CELL };
+    G.ramps.push(p.ramp);
+  } else if (type === 'ramp') {
     const [dx, dz] = DIRS[dir];
     p.ramp = { piece: p, cx: tr.pos.x, cz: tr.pos.z, dx, dz, y0, minX: cx * CELL, maxX: cx * CELL + CELL, minZ: cz * CELL, maxZ: cz * CELL + CELL };
     G.ramps.push(p.ramp);
@@ -597,10 +711,12 @@ function removePiece(p, broadcast) {
 
 function updateBuild() {
   const P = G.player, gh = G.ghost;
-  if (!P.build || !P.alive) { gh.visible = false; return; }
+  if (!P.build || !P.alive) { gh.visible = false; G.ghostCone.visible = false; return; }
   const t = buildTarget(P.build);
   const tr = pieceTransform(t.type, t.cx, t.cz, t.y0, t.dir);
-  gh.visible = true; gh.position.copy(tr.pos); gh.scale.copy(tr.size);
+  G.ghostCone.visible = t.type === 'cone';
+  if (t.type === 'cone') { gh.visible = false; G.ghostCone.position.copy(tr.pos); }
+  else { gh.visible = true; gh.position.copy(tr.pos); gh.scale.copy(tr.size); }
   gh.rotation.set(0, 0, 0);
   if (t.type === 'ramp') { gh.rotation.order = 'YXZ'; gh.rotation.set(tr.tilt, tr.rotY, 0); }
   const ok = pieceValid(t) && P.mats >= COST;
@@ -645,7 +761,7 @@ function updateStorm(dt) {
   if (S.tick >= 1) {
     S.tick -= 1;
     const P = G.player;
-    if (P.alive && !P.skydive && outside(P.pos)) damagePlayer(dps, 'storm');
+    if (P.alive && !P.skydive && !P.onBarge && outside(P.pos)) damagePlayer(dps, 'storm');
     if (!isGuest()) for (const b of G.bots) if (b.alive && outside(b.pos)) damageBot(b, dps, 'storm');
   }
 }
@@ -683,8 +799,8 @@ function insideBuilding(x, z) { return G.colliders.some(c => c.kind === 'buildin
 function botCandidates(b) {
   const list = [];
   const P = G.player;
-  if (P.alive && !(P.skydive && P.pos.y - terrainHeight(P.pos.x, P.pos.z) > 25)) list.push(P);
-  if (Net.connected && G.remote && G.remote.alive && !G.remote.skydive) list.push(G.remote);
+  if (P.alive && !P.onBarge && !(P.skydive && P.pos.y - terrainHeight(P.pos.x, P.pos.z) > 25)) list.push(P);
+  if (Net.connected && G.remote && G.remote.alive && !G.remote.skydive && !G.remote.onBarge) list.push(G.remote);
   for (const o of G.bots) if (o !== b && o.alive) list.push(o);
   return list;
 }
@@ -861,6 +977,7 @@ function updatePlayer(dt) {
   if (input.pressed.has('KeyQ')) P.build = P.build === 'wall' ? null : 'wall';
   if (input.pressed.has('KeyC')) P.build = P.build === 'floor' ? null : 'floor';
   if (input.pressed.has('KeyV')) P.build = P.build === 'ramp' ? null : 'ramp';
+  if (input.pressed.has('KeyG')) P.build = P.build === 'cone' ? null : 'cone';
   if (P.build) { P.reload = null; P.use = null; }
   if (input.pressed.has('KeyR')) startReload();
 
@@ -870,6 +987,16 @@ function updatePlayer(dt) {
   const wish = fwd.clone().multiplyScalar(mz).addScaledVector(right, mx);
   if (wish.lengthSq() > 1) wish.normalize(); // keep analog stick magnitude
   const prevY = P.pos.y;
+  if (P.onBarge) {
+    const b = G.barge;
+    P.pos.copy(b.mesh.position).add(new V3(0, -1, 0)); P.vel.set(0, 0, 0);
+    const k = (G.time - b.t0) / b.dur;
+    // jump when asked (after a moment so the start tap doesn't trigger it), or automatically near the far coast
+    if ((input.pressed.has('Space') && G.time - b.t0 > 1.2) || k > 0.92) leaveBarge(P, k > 0.92);
+    P.build = null; G.ghost.visible = false; G.ghostCone.visible = false;
+    P.model.update(dt, P.pos, P.faceYaw, 0);
+    return;
+  }
   if (P.skydive) {
     if (!P.glider && (P.pos.y - terrainHeight(P.pos.x, P.pos.z) < 55 || (input.pressed.has('Space') && P.pos.y - terrainHeight(P.pos.x, P.pos.z) < 140))) { P.glider = true; UI.toast('Glider deployed'); }
     const hs = P.glider ? 13 : 9;
@@ -960,7 +1087,7 @@ function nearestInteract() {
 // ---------------------------------------------------------------- remote player
 function updateRemote(dt) {
   const r = G.remote; if (!r) return;
-  r.model.root.visible = Net.connected && G.match.running && (r.alive || r.deathT < 4);
+  r.model.root.visible = Net.connected && G.match.running && !r.onBarge && (r.alive || r.deathT < 4);
   if (!r.alive) { r.deathT = (r.deathT || 0) + dt; r.model.tilt.rotation.x = Math.min(1.45, r.deathT * 4); r.model.update(dt, r.pos, r.yaw, 0, false); return; }
   r.deathT = 0;
   r.vel = r.target.clone().sub(r.pos).multiplyScalar(10);
@@ -974,7 +1101,7 @@ function sendState(dt) {
   stateT += dt; if (stateT < 0.066 || !Net.connected) return; stateT = 0;
   const P = G.player, it = curItem();
   send({ t: 'st', p: [+P.pos.x.toFixed(2), +P.pos.y.toFixed(2), +P.pos.z.toFixed(2)], y: +P.faceYaw.toFixed(3), pi: +P.pitch.toFixed(2), a: P.model.current || 'Idle',
-    w: P.build ? null : it && it.kind === 'weapon' ? it.key : null, r: it && it.rarity || 0, al: P.alive, sk: P.skydive });
+    w: P.build ? null : it && it.kind === 'weapon' ? it.key : null, r: it && it.rarity || 0, al: P.alive, sk: P.skydive, ob: P.onBarge });
 }
 
 // ---------------------------------------------------------------- camera
@@ -986,21 +1113,21 @@ function updateCamera(dt) {
   const zoom = w && w.zoom ? lerp(1, w.zoom, P.aimT) : 1;
   const fov = THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(BASE_FOV / 2)) / zoom));
   if (Math.abs(cam.fov - fov) > 0.01) { cam.fov = fov; cam.updateProjectionMatrix(); }
-  const dist = P.skydive ? 7.5 : P.alive ? lerp(3.6, 2.3, P.aimT) : 6;
-  const shoulder = P.skydive ? 0 : lerp(0.85, 0.95, P.aimT);
+  const dist = P.onBarge ? 30 : P.skydive ? 7.5 : P.alive ? lerp(3.6, 2.3, P.aimT) : 6;
+  const shoulder = P.skydive || P.onBarge ? 0 : lerp(0.85, 0.95, P.aimT);
   const cp = Math.cos(P.pitch);
   const fwd = new V3(-Math.sin(P.yaw) * cp, Math.sin(P.pitch), -Math.cos(P.yaw) * cp);
   const right = new V3(Math.cos(P.yaw), 0, -Math.sin(P.yaw));
   const pivot = P.pos.clone().add(new V3(0, lerp(1.75, 1.7, P.aimT), 0)).addScaledVector(right, shoulder);
   const back = fwd.clone().negate();
-  const hit = raycast(pivot, back, dist + 0.3, [], { noTrees: true });
+  const hit = P.onBarge ? { dist: 1e9 } : raycast(pivot, back, dist + 0.3, [], { noTrees: true });
   const d = Math.max(0.25, Math.min(dist, hit.dist - 0.3));
   cam.position.copy(pivot).addScaledVector(back, d);
   const th = terrainHeight(cam.position.x, cam.position.z) + 0.3;
   if (cam.position.y < th) cam.position.y = th;
   cam.lookAt(_camHit.copy(pivot).addScaledVector(fwd, 30));
   const scoped = w && P.inv[P.slot].key === 'sniper' && P.aimT > 0.85;
-  P.model.root.visible = d > 0.7 && !scoped;
+  P.model.root.visible = d > 0.7 && !scoped && !P.onBarge;
   G.scoped = scoped;
   // keep the sun's shadow box around the player
   if (G.sunLight.castShadow) {
@@ -1023,6 +1150,12 @@ export function update(dt) {
   else if (G.water && G.water.material.normalMap) { G.water.material.normalMap.offset.x += dt * 0.012; G.water.material.normalMap.offset.y += dt * 0.007; }
   for (const c of G.chests) if (!c.opened) c.glow.material.opacity = 0.55 + Math.sin(G.time * 3 + c.id) * 0.25;
   for (const l of G.loot) { l.spin += dt; l.model.rotation.y = l.spin; l.model.position.y = Math.sin(l.spin * 2) * 0.06; }
+  updateBarge(dt);
+  if (G.weak.mesh.visible) {
+    const age = G.time - G.weak.t;
+    G.weak.mesh.material.opacity = 0.95 * clamp(1 - (age - 2.5) / 0.6, 0, 1) * (0.8 + 0.2 * Math.sin(G.time * 10));
+    if (age > 3.1 || curItem() == null || curItem().key !== 'pickaxe') { G.weak.mesh.visible = false; G.weak.ref = null; }
+  }
   if (G.match.running) {
     updatePlayer(dt);
     for (const b of G.bots) updateBot(b, dt, frame);

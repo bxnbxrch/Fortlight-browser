@@ -5,6 +5,7 @@ export const WORLD = { size: 800, half: 400, water: 0 };
 export const CELL = 4;        // build grid cell size (m)
 export const LEVEL_H = 3.5;   // build grid level height (m)
 export const PLAYER_R = 0.4;  // character collision radius
+export const CONE_H = 1.6;    // height of a cone build piece (m)
 
 export const QUALITY = {
   // Low: for weak laptops and phones. Lower render resolution, coarser terrain, fewer objects, no shadows/clouds.

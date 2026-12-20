@@ -22,6 +22,7 @@ const BUTTONS = [
   ['t_wall', 'WALL', 'wall', 'key:KeyQ'],
   ['t_floor', 'FLOOR', 'floor', 'key:KeyC'],
   ['t_ramp', 'RAMP', 'ramp', 'key:KeyV'],
+  ['t_cone', 'CONE', 'cone', 'key:KeyG'],
   ['t_map', 'MAP', 'map', 'map'],
 ];
 
@@ -141,7 +142,7 @@ export function updateTouch() {
   const P = G.player;
   btnUse.classList.toggle('hidden', !G.interact);
   btnUse.textContent = G.interact && G.interact.chest ? 'OPEN' : 'GRAB';
-  for (const k of ['wall', 'floor', 'ramp']) document.getElementById('t_' + k).classList.toggle('on', P.build === k);
+  for (const k of ['wall', 'floor', 'ramp', 'cone']) document.getElementById('t_' + k).classList.toggle('on', P.build === k);
   document.getElementById('t_fire').textContent = P.build ? 'PLACE' : 'FIRE';
   document.getElementById('t_rotate').classList.toggle('hidden', innerWidth >= innerHeight);
   if (!I.rmb) document.getElementById('t_aim').classList.remove('on');

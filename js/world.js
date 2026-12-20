@@ -5,7 +5,7 @@ import { Sky } from 'three/addons/objects/Sky.js';
 import { Water } from 'three/addons/objects/Water.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { SimplifyModifier } from 'three/addons/modifiers/SimplifyModifier.js';
-import { G, WORLD, rng, LEVEL_H, CELL, sstep, clamp } from './config.js';
+import { G, WORLD, rng, LEVEL_H, CELL, CONE_H, sstep, clamp } from './config.js';
 
 const V3 = THREE.Vector3;
 const perlin = new ImprovedNoise();
@@ -893,6 +893,7 @@ export function groundHeight(x, z, feetY, step = 0.6) {
   return g;
 }
 export function rampHeight(r, x, z) {
+  if (r.cone) return r.y0 + CONE_H * (1 - Math.max(Math.abs(x - r.cx), Math.abs(z - r.cz)) / (CELL / 2));
   const t = clamp(((x - r.cx) * r.dx + (z - r.cz) * r.dz) / CELL + 0.5, 0, 1);
   return r.y0 + t * LEVEL_H;
 }
@@ -978,6 +979,18 @@ export function raycast(o, d, maxDist, chars = [], opts = {}) {
   }
   for (const r of G.ramps) {
     if (r.dead) continue;
+    if (r.cone) { // march through the cone's bounding box until the ray dips under the pyramid surface
+      const box = { minX: r.minX, maxX: r.maxX, minY: r.y0, maxY: r.y0 + CONE_H, minZ: r.minZ, maxZ: r.maxZ };
+      const t0 = rayAABB(o, d, box, best.dist);
+      if (t0 === null) continue;
+      for (let k = 0; k <= 24; k++) {
+        const t = t0 + k * 0.12; if (t >= best.dist) break;
+        const x = o.x + d.x * t, y = o.y + d.y * t, z = o.z + d.z * t;
+        if (x < r.minX || x > r.maxX || z < r.minZ || z > r.maxZ) continue;
+        if (y <= rampHeight(r, x, z) + 0.05) { best = { dist: t, type: 'piece', ref: r.piece }; break; }
+      }
+      continue;
+    }
     const k = LEVEL_H / CELL;
     const denom = d.y - k * (d.x * r.dx + d.z * r.dz);
     if (Math.abs(denom) < 1e-6) continue;

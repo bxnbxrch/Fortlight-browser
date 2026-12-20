@@ -93,7 +93,7 @@ export function update(dt, extra) {
   if (S) {
     const out = extra.outside;
     $('stormText').textContent = S.state === 'wait' ? `Storm shrinks in ${fmt(S.left)}` : S.state === 'shrink' ? `Storm closing · ${fmt(S.left)}` : 'Final circle';
-    $('stormOverlay').style.opacity = out && P.alive ? 1 : 0;
+    $('stormOverlay').style.opacity = out && P.alive && !P.onBarge && !P.skydive ? 1 : 0; // no storm tint while still in the air
   }
   // hotbar
   const it = P.inv[P.slot];
@@ -108,7 +108,7 @@ export function update(dt, extra) {
       return `<div class="slot ${i === P.slot && !P.build ? 'sel' : ''}" style="--rc:${color}"><b>${i + 1}</b><span class="nm">${name}</span><span class="sub">${sub}</span></div>`;
     }).join('');
     $('buildBar').classList.toggle('hidden', !P.build);
-    for (const k of ['wall', 'floor', 'ramp']) $('b_' + k).classList.toggle('on', P.build === k);
+    for (const k of ['wall', 'floor', 'ramp', 'cone']) $('b_' + k).classList.toggle('on', P.build === k);
   }
   const w = it && it.kind === 'weapon' ? WEAPONS[it.key] : null;
   if (w && w.kind === 'gun' && !P.build) {
@@ -138,8 +138,9 @@ export function update(dt, extra) {
       $('prompt').innerHTML = `<kbd>E</kbd> Pick up ${nm}`;
     }
   } else $('prompt').classList.add('hidden');
-  $('skyHint').classList.toggle('hidden', !P.skydive);
-  if (P.skydive) $('skyHint').innerHTML = P.glider ? 'Gliding · <kbd>WASD</kbd> steer' : `Altitude ${Math.round(P.pos.y)}m · <kbd>Space</kbd> deploy glider`;
+  $('skyHint').classList.toggle('hidden', !P.skydive && !P.onBarge);
+  if (P.onBarge) $('skyHint').innerHTML = document.body.classList.contains('touch') ? 'Riding the Skybarge · tap <kbd>JUMP</kbd> to leap off' : 'Riding the Skybarge · <kbd>Space</kbd> jump off · mouse to look around';
+  else if (P.skydive) $('skyHint').innerHTML = P.glider ? 'Gliding · <kbd>WASD</kbd> steer' : `Altitude ${Math.round(P.pos.y)}m · <kbd>Space</kbd> deploy glider`;
   // compass
   const heading = ((-P.yaw * 180 / Math.PI) % 360 + 360) % 360;
   $('compassStrip').style.transform = `translateX(${-(heading + 360) * 4}px)`;
