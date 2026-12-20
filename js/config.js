@@ -9,7 +9,7 @@ export const CONE_H = 1.6;    // height of a cone build piece (m)
 
 export const QUALITY = {
   // Low: for weak laptops and phones. Lower render resolution, coarser terrain, fewer objects, no shadows/clouds.
-  low:    { label: 'Low',    pixelRatio: 0.7, aa: false, shadows: false, shadowSize: 0,    terrainSeg: 128, trees: 380,  rocks: 16, view: 230, bots: 12, clouds: 0, rockKeep: 0.07 },
+  low:    { label: 'Low', potato: true,    pixelRatio: 0.7, aa: false, shadows: false, shadowSize: 0,    terrainSeg: 128, trees: 380,  rocks: 16, view: 230, bots: 12, clouds: 0, rockKeep: 0.07 },
   medium: { label: 'Medium', pixelRatio: 1,   aa: false, shadows: true,  shadowSize: 1024, terrainSeg: 200, trees: 850,  rocks: 42, view: 340, bots: 20, clouds: 14 },
   high:   { label: 'High',   pixelRatio: Math.min(window.devicePixelRatio || 1, 1.5), aa: true, shadows: true, shadowSize: 2048, terrainSeg: 256, trees: 1300, rocks: 64, view: 480, bots: 24, clouds: 20, pbr: true },
   // Ultra: native resolution up to 4K, 2K PBR textures, reflective water, AO + bloom + SMAA. For high-end GPUs.

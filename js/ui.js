@@ -83,6 +83,12 @@ export function stormBanner(S) {
   e.textContent = txt; e.classList.remove('show'); void e.offsetWidth; e.classList.add('show');
   clearTimeout(stormT); stormT = setTimeout(() => e.classList.remove('show'), 3500);
 }
+let placeT = null;
+export function placeBanner(name) {
+  const e = $('placeBanner'); e.innerHTML = `<small>ENTERING</small>${name.toUpperCase()}`;
+  e.classList.remove('show'); void e.offsetWidth; e.classList.add('show');
+  clearTimeout(placeT); placeT = setTimeout(() => e.classList.remove('show'), 3200);
+}
 export function matPulse(m) { const e = $('m_' + m); if (!e) return; e.classList.remove('pulse'); void e.offsetWidth; e.classList.add('pulse'); }
 export function damageFlash(a) { const d = $('damageOverlay'); d.style.opacity = a; setTimeout(() => (d.style.opacity = 0), 160); }
 export function damageDirection(worldAngle) {

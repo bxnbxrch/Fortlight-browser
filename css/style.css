@@ -231,3 +231,10 @@ body.touch .dmgdir::before { top: -120px; }
   .cols { flex-direction: row; }
   .card.controls { display: none; }
 }
+
+#placeBanner { position: absolute; left: 50%; top: 22%; transform: translateX(-50%); text-align: center; font-size: 40px; font-weight: 700; letter-spacing: 6px;
+  color: #fff; text-shadow: 0 3px 10px rgba(0,0,0,0.8); opacity: 0; pointer-events: none; white-space: nowrap; }
+#placeBanner small { display: block; font-size: 14px; letter-spacing: 5px; color: var(--accent); }
+#placeBanner.show { animation: placeb 3.2s forwards; }
+@keyframes placeb { 0% { opacity: 0; letter-spacing: 14px; } 15% { opacity: 1; letter-spacing: 6px; } 80% { opacity: 1; } 100% { opacity: 0; } }
+body.touch #placeBanner { font-size: 24px; top: 20%; }

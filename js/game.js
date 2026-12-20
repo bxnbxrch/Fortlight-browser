@@ -1,7 +1,7 @@
 // Gameplay: player, camera, combat, bots, building, loot, storm and two-player co-op.
 import * as THREE from 'three';
 import { G, WEAPONS, CONSUMABLES, RARITY, BOT_NAMES, STORM_PHASES, CELL, LEVEL_H, CONE_H, PLAYER_R, WORLD, BUILD_MATS, MAT_KEYS, MAT_CAP, rng, clamp, lerp } from './config.js';
-import { terrainHeight, groundHeight, resolveCollisions, raycast, setTreeAlive, glowTexture, POIS, updateGrass, ensureTex, rampHeight, surfaceMat } from './world.js';
+import { gridAdd, gridRemove, destroyProp, resetProps, terrainHeight, groundHeight, resolveCollisions, raycast, setTreeAlive, glowTexture, POIS, updateGrass, ensureTex, rampHeight, surfaceMat } from './world.js';
 import { CharacterModel, makeItemModel, OUTFITS, outfitIndex } from './characters.js';
 import * as UI from './ui.js';
 
@@ -22,8 +22,9 @@ function audio() {
     master = actx.createDynamicsCompressor(); master.threshold.value = -14; master.ratio.value = 6; master.connect(actx.destination);
     // short synthetic reverb so shots ring out across the island
     try {
-      const len = actx.sampleRate * 1.6, ir = actx.createBuffer(2, len, actx.sampleRate);
-      for (let ch = 0; ch < 2; ch++) { const c = ir.getChannelData(ch); for (let i = 0; i < len; i++) c[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3.2); }
+      // Low: a short mono tail, the convolver is the costliest node in the graph
+      const nch = G.q.potato ? 1 : 2, len = actx.sampleRate * (G.q.potato ? 0.7 : 1.6), ir = actx.createBuffer(nch, len, actx.sampleRate);
+      for (let ch = 0; ch < nch; ch++) { const c = ir.getChannelData(ch); for (let i = 0; i < len; i++) c[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3.2); }
       verb = actx.createConvolver(); verb.buffer = ir; const vg = actx.createGain(); vg.gain.value = 0.32; verb.connect(vg); vg.connect(master);
     } catch { verb = null; }
   }
@@ -133,6 +134,7 @@ function puff(p, color = 0xffffff, size = 0.6, life = 0.18) {
 const dustMats = {};
 function dust(p, color = 0xb8a890, size = 1.2, life = 0.9, n = 1) {
   const mat = dustMats[color] || (dustMats[color] = new THREE.SpriteMaterial({ map: glowTexture(), color, transparent: true, depthWrite: false, opacity: 0.5 }));
+  if (G.q.potato) n = Math.min(n, 2);
   for (let i = 0; i < n; i++) {
     const s = new THREE.Sprite(mat.clone()); s.position.copy(p).add(new V3((Math.random() - 0.5) * size, Math.random() * 0.3, (Math.random() - 0.5) * size));
     s.scale.setScalar(size * (0.6 + Math.random() * 0.6));
@@ -142,11 +144,13 @@ function dust(p, color = 0xb8a890, size = 1.2, life = 0.9, n = 1) {
 // small physical chunks: wood chips, stone grit, metal sparks
 const chipGeo = new THREE.BoxGeometry(1, 1, 1);
 const chipMats = {};
-const MAX_CHIPS = 160;
+const MAX_CHIPS = 160; // Low uses a third of this (see chips)
 let chipCount = 0;
 function chips(p, dir, color, n = 6, size = 0.07, speed = 4) {
   const mat = chipMats[color] || (chipMats[color] = new THREE.MeshLambertMaterial({ color }));
-  for (let i = 0; i < n && chipCount < MAX_CHIPS; i++) {
+  if (G.q.potato) n = Math.ceil(n / 2);
+  const cap = G.q.potato ? 50 : MAX_CHIPS;
+  for (let i = 0; i < n && chipCount < cap; i++) {
     const m = new THREE.Mesh(chipGeo, mat); m.position.copy(p);
     m.scale.set(size * (0.6 + Math.random()), size * (0.5 + Math.random() * 0.8), size * (0.6 + Math.random()));
     m.rotation.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
@@ -164,6 +168,7 @@ function debris(p, mat) {
 // muzzle flash: one shared light, flicked on for a frame or two
 let flashLight = null, flashT = 0;
 function muzzleFlash(p) {
+  if (G.q.potato) return;
   if (!flashLight) { flashLight = new THREE.PointLight(0xffc070, 0, 9, 2); G.scene.add(flashLight); }
   flashLight.position.copy(p); flashLight.intensity = G.q.pbr ? 30 : 6; flashT = 0.05;
 }
@@ -243,6 +248,7 @@ function onNet(m) {
     case 'pedit': { const p = G.pieces.get(m.k); if (p) editPiece(p, m.e, false); break; }
     case 'sdrop': spawnSupplyDrop(m.x, m.z, m.id, false); break;
     case 'sopen': { const d = G.drops.find(x => x.id === m.id); if (d) openSupplyDrop(d, false); break; }
+    case 'prop': { const p = G.props[m.id]; if (p && p.alive) { p.hp = 0.01; damageProp(p, 1, false); } break; }
     case 'abox': { const b = G.ammoBoxes[m.id]; if (b) openAmmoBox(b, false); break; }
     case 'pdmg': { const p = G.pieces.get(m.k); if (p) { p.hp = m.hp; tintPiece(p); } break; }
     case 'pdel': { const p = G.pieces.get(m.k); if (p) removePiece(p, false); break; }
@@ -380,8 +386,10 @@ function resetMatch() {
   G.loot = [];
   for (const p of G.pieces.values()) G.scene.remove(p.mesh);
   G.pieces.clear();
+  for (const c of G.colliders) if (c.kind === 'piece') { c.dead = true; gridRemove(c); }
   G.colliders = G.colliders.filter(c => c.kind !== 'piece');
-  G.ramps = [];
+  G.ramps = G.ramps.filter(r => !r.piece); // keep building stairs
+  resetProps();
   for (const c of G.chests) { c.opened = false; c.band.visible = true; c.glow.visible = true; }
   for (const t of G.trees) if (!t.alive) { t.hp = 100; setTreeAlive(t, true); }
   for (const f of fx) G.scene.remove(f.obj);
@@ -484,10 +492,11 @@ function spawnFloorLoot(seed) {
   const R = rng(seed ^ 0xF100);
   for (const b of G.buildings) {
     if (R() > 0.7) continue;
-    const r = R();
+    if (!b.spots.length) continue;
+    const r = R(), spot = b.spots[Math.floor(R() * b.spots.length)];
     const item = r < 0.5 ? weaponItem(WEAPON_POOL[Math.floor(R() * WEAPON_POOL.length)], rollRarity(R)) : r < 0.8 ? consumableItem(R) : ammoItem(['light', 'medium', 'heavy', 'shells'][Math.floor(R() * 4)]);
-    const l = spawnLoot(item, b.front.clone().setY(b.y + 2), 'f' + b.x.toFixed(1) + ',' + b.z.toFixed(1));
-    if (item.kind === 'weapon') spawnLoot(ammoItem(WEAPONS[item.key].ammo), b.front.clone().add(new V3(0.8, b.y + 2, 0.4)), l.id + 'a');
+    const l = spawnLoot(item, spot.clone().setY(spot.y + 0.3), 'f' + b.x.toFixed(1) + ',' + b.z.toFixed(1));
+    if (item.kind === 'weapon') spawnLoot(ammoItem(WEAPONS[item.key].ammo), spot.clone().add(new V3(0.8, 0.3, 0.4)), l.id + 'a');
   }
 }
 
@@ -584,6 +593,7 @@ function playerFire() {
     } else if (mat) {
       const n = mat === 'wood' ? 7 : mat === 'stone' ? 6 : 5;
       gainMats(P, crit ? n * 2 : n, crit, mat); sfx(mat === 'metal' ? 'clang' : 'chop', crit ? 1.1 : 0.8);
+      if (hit.type === 'prop') damageProp(hit.ref, crit ? 50 : 25, true);
       puff(hit.point, crit ? 0xffd27a : 0xcccccc, crit ? 0.7 : 0.4);
       chips(hit.point, d, mat === 'wood' ? 0x8a6236 : mat === 'stone' ? 0x8c8378 : 0xb8c2ca, crit ? 9 : 5);
     }
@@ -646,6 +656,17 @@ function weakSpotHit(hit, dir) {
   W.t = G.time;
   return inside;
 }
+function damageProp(p, dmg, broadcast) {
+  if (!p || !p.alive) return;
+  p.hp -= dmg;
+  if (p.hp <= 0) {
+    destroyProp(p);
+    const c = new V3(p.x, p.y + 1, p.z);
+    chips(c, null, 0x9aa4ac, 18, 0.3, 6); dust(c, 0x8a8a8a, 3, 1.4, 5); sfx('break', volAt(c), 'metal'); shake(0.15 * volAt(c));
+    if (broadcast) send({ t: 'prop', id: p.id });
+  }
+}
+
 // Which build material a harvestable surface gives (null = not harvestable)
 function harvestMat(hit) {
   if (hit.type === 'tree' || hit.type === 'crate') return 'wood';
@@ -672,6 +693,7 @@ function impact(hit, dir, dmg) {
   }
   if (hit.type === 'tree') { hit.ref.hp -= dmg * 0.2; chips(hit.point, dir, 0x8a6236, 3, 0.05); return; }
   const mat = harvestMat(hit);
+  if (hit.type === 'prop') damageProp(hit.ref, dmg * 0.3, true);
   if (mat === 'metal') { puff(hit.point, 0xffd08a, 0.3, 0.08); chips(hit.point, dir, 0xffc860, 3, 0.03, 6); }
   else if (hit.type === 'terrain') { dust(hit.point, 0x9a8a6a, 0.5, 0.6, 1); chips(hit.point, dir, 0x6b5a40, 2, 0.04, 3); }
   else { puff(hit.point, 0xdddddd, 0.3); chips(hit.point, dir, 0x8c8378, 2, 0.04, 3); }
@@ -797,7 +819,7 @@ function pieceKey(type, cx, cz, y0, dir) {
 function pieceUnder(pos) {
   for (const r of G.ramps) {
     if (r.dead) continue;
-    if (pos.x >= r.minX && pos.x <= r.maxX && pos.z >= r.minZ && pos.z <= r.maxZ && Math.abs(rampHeight(r, pos.x, pos.z) - pos.y) < 0.35) return r.piece;
+    if (r.piece && pos.x >= r.minX && pos.x <= r.maxX && pos.z >= r.minZ && pos.z <= r.maxZ && Math.abs(rampHeight(r, pos.x, pos.z) - pos.y) < 0.35) return r.piece;
   }
   for (const c of G.colliders) {
     if (c.kind !== 'piece' || c.ref.type !== 'floor' || c.dead) continue;
@@ -885,7 +907,7 @@ function pieceMaterial(mat) {
 // (Re)creates a piece's meshes and colliders, e.g. after an edit
 function buildPieceBody(p) {
   if (p.mesh) G.scene.remove(p.mesh);
-  for (const c of p.cols) { c.dead = true; const i = G.colliders.indexOf(c); if (i >= 0) G.colliders.splice(i, 1); }
+  for (const c of p.cols) { c.dead = true; gridRemove(c); const i = G.colliders.indexOf(c); if (i >= 0) G.colliders.splice(i, 1); }
   p.cols = [];
   const tr = pieceTransform(p.type, p.cx, p.cz, p.y0, p.dir);
   let obj;
@@ -907,7 +929,7 @@ function buildPieceBody(p) {
   obj.traverse(o => { if (o.isMesh) o.castShadow = o.receiveShadow = G.q.shadows; });
   G.scene.add(obj);
   p.mesh = obj; p.center = tr.pos.clone();
-  for (const c of p.cols) G.colliders.push(c);
+  for (const c of p.cols) { G.colliders.push(c); gridAdd(c); }
 }
 
 export function placePiece(type, cx, cz, y0, dir, owner, broadcast = true, mat = 'wood') {
@@ -968,7 +990,7 @@ function removePiece(p, broadcast) {
   if (p.dead) return;
   p.dead = true;
   G.scene.remove(p.mesh); G.pieces.delete(p.key);
-  for (const c of p.cols) { c.dead = true; const i = G.colliders.indexOf(c); if (i >= 0) G.colliders.splice(i, 1); }
+  for (const c of p.cols) { c.dead = true; gridRemove(c); const i = G.colliders.indexOf(c); if (i >= 0) G.colliders.splice(i, 1); }
   if (p.ramp) { p.ramp.dead = true; G.ramps.splice(G.ramps.indexOf(p.ramp), 1); }
   debris(p.center, p.mat);
   sfx('break', volAt(p.center), p.mat);
@@ -1199,7 +1221,7 @@ function spawnBots(seed) {
     G.bots.push(b);
   }
 }
-function insideBuilding(x, z) { return G.colliders.some(c => c.kind === 'building' && x > c.minX - 1 && x < c.maxX + 1 && z > c.minZ - 1 && z < c.maxZ + 1); }
+function insideBuilding(x, z) { return G.buildings.some(b => Math.abs(x - b.x) < b.W / 2 + 1 && Math.abs(z - b.z) < b.D / 2 + 1); }
 
 function botCandidates(b) {
   const list = [];
@@ -1517,6 +1539,12 @@ function updatePlayer(dt) {
   let dy = ((targetYaw - P.faceYaw + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
   P.faceYaw += dy * Math.min(1, dt * 12);
 
+  // entering a named place
+  if (!P.onBarge) {
+    let here = null;
+    for (const poi of POIS) if (Math.hypot(P.pos.x - poi.x, P.pos.z - poi.z) < poi.r) { here = poi; break; }
+    if (here !== P.place) { if (here && (!P.skydive || P.pos.y - terrainHeight(P.pos.x, P.pos.z) < 60)) UI.placeBanner(here.name); P.place = here; }
+  }
   // footsteps
   if (P.onGround && !P.skydive && hs > 1.2) {
     P.stepT += dt * hs / 1.7;
