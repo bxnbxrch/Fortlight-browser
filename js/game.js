@@ -9,7 +9,8 @@ const V3 = THREE.Vector3;
 const UP = new V3(0, 1, 0);
 const BASE_FOV = 72;
 
-export const input = { keys: {}, pressed: new Set(), lmb: false, lmbPressed: false, rmb: false, wheel: 0, sens: 0.0022 };
+export const input = { keys: {}, pressed: new Set(), lmb: false, lmbPressed: false, rmb: false, wheel: 0, sens: 0.0022,
+  ax: 0, ay: 0, sprint: false }; // ax/ay: analog stick (touch), -1..1
 
 // ---------------------------------------------------------------- audio (synthesized, no downloads)
 let actx = null, noiseBuf = null;
@@ -219,7 +220,7 @@ export function startMatch(seed) {
   spawnFloorLoot(seed);
   initStorm(seed);
   UI.showHUD();
-  UI.toast('Drop in! Space opens the glider early.');
+  UI.toast(document.body.classList.contains('touch') ? 'Drop in! Tap JUMP to open the glider early.' : 'Drop in! Space opens the glider early.');
 }
 
 function endMatch(win) {
@@ -865,9 +866,9 @@ function updatePlayer(dt) {
 
   // movement
   const fwd = new V3(-Math.sin(P.yaw), 0, -Math.cos(P.yaw)), right = new V3(Math.cos(P.yaw), 0, -Math.sin(P.yaw));
-  let mz = (K.KeyW ? 1 : 0) - (K.KeyS ? 1 : 0), mx = (K.KeyD ? 1 : 0) - (K.KeyA ? 1 : 0);
+  const mz = clamp((K.KeyW ? 1 : 0) - (K.KeyS ? 1 : 0) + input.ay, -1, 1), mx = clamp((K.KeyD ? 1 : 0) - (K.KeyA ? 1 : 0) + input.ax, -1, 1);
   const wish = fwd.clone().multiplyScalar(mz).addScaledVector(right, mx);
-  if (wish.lengthSq() > 0) wish.normalize();
+  if (wish.lengthSq() > 1) wish.normalize(); // keep analog stick magnitude
   const prevY = P.pos.y;
   if (P.skydive) {
     if (!P.glider && (P.pos.y - terrainHeight(P.pos.x, P.pos.z) < 55 || (input.pressed.has('Space') && P.pos.y - terrainHeight(P.pos.x, P.pos.z) < 140))) { P.glider = true; UI.toast('Glider deployed'); }
@@ -876,7 +877,7 @@ function updatePlayer(dt) {
     P.vel.z = lerp(P.vel.z, wish.z * hs, Math.min(1, dt * 2));
     P.vel.y = P.glider ? lerp(P.vel.y, -6, Math.min(1, dt * 3)) : Math.max(P.vel.y - 25 * dt, -42);
   } else {
-    const sprint = K.ShiftLeft && mz > 0 && P.aimT < 0.3 && !P.use;
+    const sprint = (K.ShiftLeft || input.sprint) && mz > 0 && P.aimT < 0.3 && !P.use;
     let speed = sprint ? 6.8 : 4.6;
     if (P.aimT > 0.5) speed = 3.2;
     if (P.use) speed = 2.4;

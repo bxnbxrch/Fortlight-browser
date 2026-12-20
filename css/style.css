@@ -129,3 +129,73 @@ button.small { padding: 4px 10px; background: rgba(255,255,255,0.14); color: #ff
 #endTitle { font-size: 64px; margin: 0 0 6px; letter-spacing: 3px; }
 #endTitle.win { color: var(--accent); }
 #endStats { font-size: 22px; margin-bottom: 26px; opacity: 0.85; }
+
+/* ---------------------------------------------------------------- touch / mobile */
+html, body { overscroll-behavior: none; -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; }
+body.touch #game, body.touch #touch { touch-action: none; }
+.touchOnly { display: none; }
+body.touch .touchOnly { display: block; color: var(--teal); }
+#touch { position: fixed; inset: 0; z-index: 4; pointer-events: none; }
+#touch .tbtn, #t_stick { pointer-events: auto; }
+#t_stick { position: absolute; left: calc(70px + env(safe-area-inset-left)); top: calc(100% - 110px); width: 110px; height: 110px; margin: -55px 0 0 -55px;
+  border-radius: 50%; background: rgba(255,255,255,0.08); border: 2px solid rgba(255,255,255,0.25); pointer-events: none; }
+#t_stick.active { background: rgba(255,255,255,0.14); }
+#t_knob { position: absolute; left: 50%; top: 50%; width: 48px; height: 48px; margin: -24px 0 0 -24px; border-radius: 50%; background: rgba(255,255,255,0.55); }
+.tbtn { position: absolute; width: 58px; height: 58px; border-radius: 50%; background: rgba(12,18,26,0.55); border: 2px solid rgba(255,255,255,0.35);
+  color: #fff; font: 700 13px 'Rajdhani', sans-serif; letter-spacing: 0.5px; padding: 0; touch-action: none; }
+.tbtn.down { background: rgba(255,255,255,0.35); }
+.tbtn.on { border-color: var(--teal); color: var(--teal); }
+.a_fire { right: calc(24px + env(safe-area-inset-right)); bottom: 86px; width: 84px; height: 84px; font-size: 17px; background: rgba(255,120,60,0.45); border-color: rgba(255,190,140,0.8); }
+.a_fire2 { display: none; }
+.a_aim { right: calc(122px + env(safe-area-inset-right)); bottom: 132px; }
+.a_jump { right: calc(118px + env(safe-area-inset-right)); bottom: 56px; }
+.a_reload { right: calc(44px + env(safe-area-inset-right)); bottom: 182px; width: 46px; height: 46px; }
+.a_use { right: calc(190px + env(safe-area-inset-right)); bottom: 92px; background: rgba(255,200,69,0.4); border-color: #ffc845; }
+.a_wall, .a_floor, .a_ramp, .a_map { top: calc(8px + env(safe-area-inset-top)); width: 48px; height: 40px; border-radius: 10px; font-size: 11px; }
+.a_map { right: calc(8px + env(safe-area-inset-right)); }
+.a_wall { right: calc(62px + env(safe-area-inset-right)); }
+.a_floor { right: calc(116px + env(safe-area-inset-right)); }
+.a_ramp { right: calc(170px + env(safe-area-inset-right)); }
+#t_rotate { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(5,10,16,0.92); font-size: 24px; font-weight: 700; z-index: 20; pointer-events: auto; text-align: center; padding: 20px; }
+
+/* compact HUD on touch devices */
+body.touch #hotbar .slot { pointer-events: auto; width: 52px; height: 44px; padding: 2px 4px; }
+body.touch .slot .nm { font-size: 10px; }
+body.touch .slot .sub { font-size: 10px; }
+body.touch .slot.sel { transform: translateY(-3px); }
+body.touch #bottomRight { right: 0; left: 0; bottom: 4px; align-items: center; }
+body.touch #ammoList { display: none; }
+body.touch #ammoBox { position: fixed; right: calc(8px + env(safe-area-inset-right)); bottom: 4px; padding: 0 8px; }
+body.touch #magNum { font-size: 24px; } body.touch #reserveNum { font-size: 14px; } body.touch #ammoName { font-size: 10px; }
+body.touch #bottomLeft { left: calc(142px + env(safe-area-inset-left)); top: 6px; bottom: auto; width: 170px; padding: 4px 8px; }
+body.touch .stat { margin-bottom: 3px; } body.touch .stat .bar { height: 10px; } body.touch .stat .lbl { width: 42px; font-size: 10px; }
+body.touch .stat .num { font-size: 14px; width: 26px; } body.touch #mats { font-size: 12px; } body.touch #mats b { font-size: 14px; }
+body.touch #topLeft { top: 6px; left: calc(6px + env(safe-area-inset-left)); width: 128px; padding: 4px; }
+body.touch #minimap { width: 120px; height: 120px; }
+body.touch #matchInfo { font-size: 11px; margin-top: 2px; }
+body.touch #compass { display: none; }
+body.touch #compassStrip { left: 120px; }
+body.touch #killfeed { top: 56px; right: calc(8px + env(safe-area-inset-right)); font-size: 12px; }
+body.touch #buildBar { display: none !important; }
+body.touch #toast { font-size: 16px; top: 14%; }
+body.touch #prompt, body.touch #skyHint { font-size: 14px; }
+body.touch #prompt kbd, body.touch #skyHint kbd { display: none; }
+body.touch #fps { right: auto; left: calc(142px + env(safe-area-inset-left)); top: 90px; }
+body.touch .dmgdir::before { top: -120px; }
+
+/* menus on small screens */
+@media (max-width: 900px), (max-height: 560px) {
+  #menu, #endScreen { align-items: flex-start; overflow-y: auto; }
+  .menuInner { padding: 14px; }
+  h1 { font-size: 52px; letter-spacing: 3px; }
+  .tag { font-size: 14px; margin-bottom: 14px; }
+  #playBtn, #againBtn { font-size: 24px; padding: 8px 50px; }
+  .cols { flex-direction: column; margin-top: 14px; gap: 10px; }
+  .card { font-size: 14px; padding: 10px 12px; }
+  #loading { width: 80vw; }
+  #endTitle { font-size: 38px; }
+}
+@media (max-height: 560px) and (min-width: 600px) {
+  .cols { flex-direction: row; }
+  .card.controls { display: none; }
+}

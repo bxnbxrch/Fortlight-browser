@@ -16,6 +16,8 @@ Then open http://localhost:8000. GitHub Pages serves it as-is.
 
 WASD move · Shift sprint · Space jump / glider · LMB fire / use · RMB aim · R reload · 1–6 / wheel switch slot · E open / pick up · Q wall · C floor · V ramp · M map
 
+On phones and tablets (landscape): left thumb moves (push past the edge to sprint), drag anywhere to look, and use the on-screen FIRE / AIM / JUMP / R / build / MAP buttons. Tap hotbar slots to switch.
+
 ## Assets
 
 Loaded at runtime (internet needed): the three.js example soldier with Mixamo animations, and CC0 rocks and textures from Poly Haven. Graphics presets (Low / Medium / High) are in the main menu; Low is the default for low-spec PCs.

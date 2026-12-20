@@ -6,6 +6,7 @@ import { buildWorld } from './world.js';
 import { setCharacterSource } from './characters.js';
 import * as Game from './game.js';
 import * as UI from './ui.js';
+import { isTouch, initTouch, enterMobileMode, updateTouch } from './touch.js';
 
 const qKey = localStorage.getItem('fl_quality') || 'low';
 G.q = QUALITY[qKey] || QUALITY.low;
@@ -57,8 +58,8 @@ async function load() {
 }
 
 // ---------------------------------------------------------------- input
-const locked = () => document.pointerLockElement === canvas;
-const lock = () => { try { const p = canvas.requestPointerLock(); if (p && p.catch) p.catch(() => {}); } catch { /* ignore */ } };
+const locked = () => isTouch || document.pointerLockElement === canvas; // phones have no pointer lock
+const lock = () => { if (isTouch) { enterMobileMode(); return; } try { const p = canvas.requestPointerLock(); if (p && p.catch) p.catch(() => {}); } catch { /* ignore */ } };
 const I = Game.input;
 addEventListener('keydown', (e) => {
   if (['Space', 'Tab'].includes(e.code) && locked()) e.preventDefault();
@@ -74,11 +75,12 @@ canvas.addEventListener('mousedown', (e) => {
   if (e.button === 2) I.rmb = true;
 });
 addEventListener('mouseup', (e) => { if (e.button === 0) I.lmb = false; if (e.button === 2) I.rmb = false; });
-addEventListener('mousemove', (e) => { if (locked()) Game.onMouseMove(e.movementX, e.movementY); });
+addEventListener('mousemove', (e) => { if (!isTouch && locked()) Game.onMouseMove(e.movementX, e.movementY); });
 addEventListener('wheel', (e) => { if (locked()) I.wheel += Math.sign(e.deltaY); }, { passive: true });
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 document.addEventListener('pointerlockchange', () => { if (!locked()) { I.lmb = I.rmb = false; } });
 
+initTouch();
 UI.init({
   quality: qKey,
   sens,
@@ -110,6 +112,7 @@ function loop(now) {
     UI.update(dt, { alive: Game.countAlive(), outside: G.storm && Game.outside(G.player.pos) });
   }
   UI.setPaused(running && !G.match.over && !locked() && document.getElementById('endScreen').classList.contains('hidden') && document.getElementById('menu').classList.contains('hidden'));
+  updateTouch();
   renderer.render(scene, camera);
   fpsN++; fpsT += dt;
   if (fpsT > 0.5) { fpsEl.textContent = Math.round(fpsN / fpsT) + ' FPS'; fpsN = 0; fpsT = 0; }
