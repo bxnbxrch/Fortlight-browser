@@ -1,0 +1,1041 @@
+// Gameplay: player, camera, combat, bots, building, loot, storm and two-player co-op.
+import * as THREE from 'three';
+import { G, WEAPONS, CONSUMABLES, RARITY, BOT_NAMES, STORM_PHASES, CELL, LEVEL_H, PLAYER_R, WORLD, rng, clamp, lerp } from './config.js';
+import { terrainHeight, groundHeight, resolveCollisions, raycast, setTreeAlive, glowTexture, POIS, updateGrass, ensureTex, rampHeight } from './world.js';
+import { CharacterModel, makeItemModel } from './characters.js';
+import * as UI from './ui.js';
+
+const V3 = THREE.Vector3;
+const UP = new V3(0, 1, 0);
+const BASE_FOV = 72;
+
+export const input = { keys: {}, pressed: new Set(), lmb: false, lmbPressed: false, rmb: false, wheel: 0, sens: 0.0022 };
+
+// ---------------------------------------------------------------- audio (synthesized, no downloads)
+let actx = null, noiseBuf = null;
+function audio() {
+  if (!actx) {
+    try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch { return null; }
+    noiseBuf = actx.createBuffer(1, actx.sampleRate * 0.6, actx.sampleRate);
+    const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  }
+  return actx;
+}
+export function sfx(type, vol = 1, key = '') {
+  const a = audio(); if (!a || vol <= 0.01) return;
+  const t = a.currentTime, out = a.createGain(); out.connect(a.destination);
+  if (type === 'shot') {
+    const src = a.createBufferSource(); src.buffer = noiseBuf;
+    const f = a.createBiquadFilter(); f.type = 'lowpass';
+    f.frequency.value = { sniper: 2200, shotgun: 1400, ar: 3200, smg: 4200, pistol: 3600 }[key] || 3000;
+    const dur = { sniper: 0.55, shotgun: 0.4, ar: 0.18, smg: 0.12, pistol: 0.16 }[key] || 0.2;
+    out.gain.setValueAtTime(0.5 * vol, t); out.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    src.connect(f); f.connect(out); src.start(t); src.stop(t + dur);
+    const o = a.createOscillator(); o.frequency.setValueAtTime(key === 'sniper' ? 90 : 140, t); o.frequency.exponentialRampToValueAtTime(40, t + 0.12);
+    const og = a.createGain(); og.gain.setValueAtTime(0.4 * vol, t); og.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+    o.connect(og); og.connect(a.destination); o.start(t); o.stop(t + 0.15);
+  } else {
+    const o = a.createOscillator();
+    const spec = { hit: [880, 0.06, 'square', 0.08], head: [1320, 0.09, 'square', 0.1], kill: [520, 0.3, 'triangle', 0.2], build: [120, 0.12, 'triangle', 0.25],
+      pick: [660, 0.1, 'sine', 0.2], chest: [990, 0.35, 'sine', 0.2], chop: [220, 0.08, 'square', 0.12], hurt: [160, 0.12, 'sawtooth', 0.12], reload: [400, 0.05, 'square', 0.06] }[type] || [440, 0.1, 'sine', 0.1];
+    o.type = spec[2]; o.frequency.setValueAtTime(spec[0], t);
+    if (type === 'pick' || type === 'chest') o.frequency.exponentialRampToValueAtTime(spec[0] * 1.6, t + spec[1]);
+    if (type === 'kill') o.frequency.exponentialRampToValueAtTime(spec[0] * 2, t + spec[1]);
+    out.gain.setValueAtTime(spec[3] * vol, t); out.gain.exponentialRampToValueAtTime(0.001, t + spec[1]);
+    o.connect(out); o.start(t); o.stop(t + spec[1] + 0.02);
+  }
+}
+const volAt = (p) => clamp(1 - G.camera.position.distanceTo(p) / 180, 0, 1);
+
+// ---------------------------------------------------------------- effects
+const fx = [];
+const tracerGeo = new THREE.CylinderGeometry(0.018, 0.018, 1, 4, 1, true);
+const tracerMats = {};
+function tracerMat(c) { return tracerMats[c] || (tracerMats[c] = new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false, fog: false })); }
+export function tracer(a, b, color = 0xffe7a0) {
+  const len = a.distanceTo(b); if (len < 0.3) return;
+  const m = new THREE.Mesh(tracerGeo, tracerMat(color));
+  m.position.copy(a).lerp(b, 0.5); m.scale.set(1, len, 1);
+  m.quaternion.setFromUnitVectors(UP, new V3().subVectors(b, a).normalize());
+  G.scene.add(m); fx.push({ obj: m, t: 0, life: 0.06 });
+}
+const spriteMats = {};
+function puff(p, color = 0xffffff, size = 0.6, life = 0.18) {
+  const mat = spriteMats[color] || (spriteMats[color] = new THREE.SpriteMaterial({ map: glowTexture(), color, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+  const s = new THREE.Sprite(mat); s.position.copy(p); s.scale.setScalar(size);
+  G.scene.add(s); fx.push({ obj: s, t: 0, life, grow: size * 2 });
+}
+function updateFx(dt) {
+  for (let i = fx.length - 1; i >= 0; i--) {
+    const f = fx[i]; f.t += dt;
+    if (f.grow) f.obj.scale.setScalar(f.obj.scale.x + f.grow * dt);
+    if (f.t >= f.life) { G.scene.remove(f.obj); fx.splice(i, 1); }
+  }
+}
+
+// ---------------------------------------------------------------- networking (PeerJS, two players, co-op)
+export const Net = { peer: null, conn: null, host: false, connected: false, myId: null };
+export function initNet() {
+  if (typeof Peer === 'undefined') { UI.setPeerStatus('Multiplayer unavailable (PeerJS failed to load)'); return; }
+  const peer = new Peer();
+  Net.peer = peer;
+  peer.on('open', id => { Net.myId = id; UI.setMyId(id); });
+  peer.on('connection', c => { if (Net.conn) { c.close(); return; } Net.host = true; attachConn(c); });
+  peer.on('error', e => UI.setPeerStatus('Connection error: ' + e.type));
+}
+export function joinPeer(id) {
+  if (!Net.peer || !id) return;
+  Net.host = false;
+  UI.setPeerStatus('Connecting…');
+  attachConn(Net.peer.connect(id.trim(), { reliable: true }));
+}
+function attachConn(c) {
+  Net.conn = c;
+  c.on('open', () => {
+    Net.connected = true;
+    UI.setPeerStatus(Net.host ? 'Friend joined. Press Play to drop in together.' : 'Connected. Waiting for your friend to press Play…');
+    UI.setPlayEnabled(Net.host);
+    ensureRemote();
+  });
+  c.on('data', onNet);
+  c.on('close', () => {
+    Net.connected = false; Net.conn = null; Net.host = false;
+    UI.setPeerStatus('Friend disconnected'); UI.setPlayEnabled(true);
+    if (G.remote) { G.remote.alive = false; G.remote.model.root.visible = false; }
+  });
+}
+function send(m) { if (Net.connected && Net.conn) { try { Net.conn.send(m); } catch { /* ignore */ } } }
+const isGuest = () => Net.connected && !Net.host;
+
+function ensureRemote() {
+  if (G.remote) return;
+  G.remote = { name: 'Friend', pos: new V3(0, -50, 0), target: new V3(0, -50, 0), yaw: 0, pitch: 0, alive: false, anim: 'Idle', isRemote: true,
+    model: new CharacterModel(G.scene, { tint: 0x9dffb8, shadows: G.q.shadows }) };
+  G.remote.model.root.visible = false;
+}
+
+function onNet(m) {
+  switch (m.t) {
+    case 'start': startMatch(m.seed); break;
+    case 'st': {
+      ensureRemote(); const r = G.remote;
+      r.target.fromArray(m.p); if (!r.alive && m.al) r.pos.copy(r.target);
+      r.yaw = m.y; r.pitch = m.pi; r.anim = m.a; r.alive = m.al; r.skydive = m.sk;
+      r.model.setWeapon(m.w, m.r); r.model.root.visible = G.match && G.match.running;
+      break;
+    }
+    case 'shot': { const a = new V3().fromArray(m.a); for (const e of m.e) tracer(a, new V3().fromArray(e)); sfx('shot', volAt(a) * 0.8, m.k); break; }
+    case 'build': placePiece(m.type, m.cx, m.cz, m.y0, m.dir, null, false); break;
+    case 'pdmg': { const p = G.pieces.get(m.k); if (p) { p.hp = m.hp; tintPiece(p); } break; }
+    case 'pdel': { const p = G.pieces.get(m.k); if (p) removePiece(p, false); break; }
+    case 'chest': { const c = G.chests[m.id]; if (c) openChest(c, false); break; }
+    case 'pick': { const l = G.loot.find(x => x.id === m.id); if (l) removeLoot(l); break; }
+    case 'drop': spawnLoot(m.item, new V3().fromArray(m.p), m.id); break;
+    case 'tree': { const t = G.trees[m.i]; if (t && t.alive) setTreeAlive(t, false); break; }
+    case 'bots': for (const s of m.b) { const b = G.bots[s[0]]; if (b) applyBotState(b, s); } break;
+    case 'bhit': { const b = G.bots[m.i]; if (b && b.alive) damageBot(b, m.d, G.remote, m.h); break; }
+    case 'dmg': damagePlayer(m.d, { name: m.by }); break;
+    case 'bshot': { const a = new V3().fromArray(m.a), e = new V3().fromArray(m.e); tracer(a, e, 0xff9a7a); sfx('shot', volAt(a) * 0.7, m.k); break; }
+    case 'feed': UI.feed(m.s); break;
+    case 'kill': G.player.kills++; break;
+    case 'win': if (G.match && !G.match.over) endMatch(true); break;
+  }
+}
+
+// ---------------------------------------------------------------- player
+function newPlayer() {
+  return {
+    name: 'You', pos: new V3(), vel: new V3(), yaw: 0, pitch: 0, onGround: false, hp: 100, shield: 0, alive: true, kills: 0,
+    skydive: false, glider: false, swimming: false,
+    inv: [{ kind: 'weapon', key: 'pickaxe', rarity: 0 }, null, null, null, null, null], slot: 0,
+    ammo: { light: 0, medium: 0, heavy: 0, shells: 0 }, mats: 150,
+    build: null, aimT: 0, nextFire: 0, reload: null, use: null, bloom: 0, swing: 0, faceYaw: 0, lastShotT: -10, deathT: 0,
+  };
+}
+
+// ---------------------------------------------------------------- match lifecycle
+export function initGame() {
+  G.pieces = new Map(); G.loot = []; G.bots = [];
+  G.player = newPlayer();
+  G.player.model = new CharacterModel(G.scene, { shadows: G.q.shadows });
+  G.player.model.root.visible = false;
+  G.match = { running: false, over: false };
+  // storm wall
+  const c = document.createElement('canvas'); c.width = 64; c.height = 256;
+  const g = c.getContext('2d'); const gr = g.createLinearGradient(0, 0, 0, 256);
+  gr.addColorStop(0, 'rgba(255,140,60,0)'); gr.addColorStop(0.5, 'rgba(255,120,50,0.55)'); gr.addColorStop(1, 'rgba(200,60,40,0.85)');
+  g.fillStyle = gr; g.fillRect(0, 0, 64, 256);
+  for (let i = 0; i < 60; i++) { g.fillStyle = `rgba(255,200,140,${Math.random() * 0.25})`; g.fillRect(Math.random() * 64, Math.random() * 256, 2, 30 + Math.random() * 60); }
+  const tex = new THREE.CanvasTexture(c); tex.wrapS = THREE.RepeatWrapping; tex.repeat.set(30, 1);
+  const wall = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 96, 1, true),
+    new THREE.MeshBasicMaterial({ map: tex, transparent: true, side: THREE.DoubleSide, depthWrite: false, fog: false, opacity: 0.75 }));
+  wall.scale.set(420, 320, 420); wall.position.y = 100; wall.visible = false;
+  G.scene.add(wall); G.stormWall = wall;
+  // build ghost
+  G.ghost = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: 0x5ad0ff, transparent: true, opacity: 0.35, depthWrite: false }));
+  G.ghost.visible = false; G.scene.add(G.ghost);
+  G.pieceMat = new THREE.MeshLambertMaterial({ map: ensureTex(G.tex.build, '#8a6a48') });
+}
+
+function resetMatch() {
+  for (const b of G.bots) b.model.dispose(G.scene);
+  G.bots = [];
+  for (const l of G.loot) G.scene.remove(l.group);
+  G.loot = [];
+  for (const p of G.pieces.values()) G.scene.remove(p.mesh);
+  G.pieces.clear();
+  G.colliders = G.colliders.filter(c => c.kind !== 'piece');
+  G.ramps = [];
+  for (const c of G.chests) { c.opened = false; c.band.visible = true; c.glow.visible = true; }
+  for (const t of G.trees) if (!t.alive) { t.hp = 100; setTreeAlive(t, true); }
+  for (const f of fx) G.scene.remove(f.obj);
+  fx.length = 0;
+  const model = G.player.model;
+  Object.assign(G.player, newPlayer(), { model });
+  model.tilt.rotation.set(0, 0, 0);
+  if (G.remote) { G.remote.alive = false; }
+}
+
+export function hostStart() {
+  const seed = (Math.random() * 1e9) | 0;
+  if (Net.connected && Net.host) send({ t: 'start', seed });
+  startMatch(seed);
+}
+
+export function startMatch(seed) {
+  resetMatch();
+  G.matchSeed = seed;
+  G.match = { running: true, over: false, start: G.time, endAt: 0 };
+  const R = rng(seed);
+  // drop in from the sky
+  const P = G.player;
+  const a = R() * Math.PI * 2, d = 60 + R() * 140;
+  P.pos.set(Math.cos(a) * d + (isGuest() ? 12 : 0), 170, Math.sin(a) * d);
+  P.yaw = Math.atan2(P.pos.x, P.pos.z); // face the island center
+  P.skydive = true; P.glider = false; P.vel.set(0, 0, 0);
+  P.model.root.visible = true;
+  P.model.setWeapon('pickaxe');
+  spawnBots(seed);
+  spawnFloorLoot(seed);
+  initStorm(seed);
+  UI.showHUD();
+  UI.toast('Drop in! Space opens the glider early.');
+}
+
+function endMatch(win) {
+  if (G.match.over) return;
+  G.match.over = true;
+  const alive = countAlive();
+  const place = win ? 1 : alive + 1;
+  setTimeout(() => UI.endScreen({ win, place, kills: G.player.kills, guest: isGuest() }), win ? 600 : 2200);
+}
+
+export function countAlive() {
+  let n = G.bots.filter(b => b.alive).length + (G.player.alive ? 1 : 0);
+  if (Net.connected && G.remote && G.remote.alive) n++;
+  return n;
+}
+
+// ---------------------------------------------------------------- items
+const WEAPON_POOL = ['pistol', 'smg', 'smg', 'ar', 'ar', 'ar', 'shotgun', 'shotgun', 'sniper'];
+function rollRarity(R, bonus = 0) { const r = R() + bonus; return r < 0.42 ? 0 : r < 0.7 ? 1 : r < 0.88 ? 2 : r < 0.97 ? 3 : 4; }
+function weaponItem(key, rarity) { return { kind: 'weapon', key, rarity, inMag: WEAPONS[key].mag }; }
+function ammoItem(type) { return { kind: 'ammo', type, count: { light: 36, medium: 30, heavy: 6, shells: 10 }[type] }; }
+function consumableItem(R) {
+  const k = ['bandage', 'bandage', 'medkit', 'shieldS', 'shieldS', 'shieldL'][Math.floor(R() * 6)];
+  return { kind: 'item', key: k, count: { bandage: 5, medkit: 1, shieldS: 3, shieldL: 1 }[k] };
+}
+
+let lootSeq = 0;
+function spawnLoot(item, pos, id) {
+  id = id || (Net.host ? 'h' : isGuest() ? 'g' : 's') + (lootSeq++);
+  const g = new THREE.Group();
+  const m = makeItemModel(item); m.scale.setScalar(item.kind === 'weapon' ? 1.25 : 1.6); g.add(m);
+  const color = item.kind === 'weapon' ? RARITY[item.rarity].color : item.kind === 'ammo' ? '#d9d2a0' : CONSUMABLES[item.key].color;
+  const beam = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture(), color, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.7 }));
+  beam.scale.set(0.9, item.kind === 'weapon' ? 2.6 : 1.4, 1); beam.position.y = item.kind === 'weapon' ? 0.7 : 0.3;
+  g.add(beam);
+  const y = groundHeight(pos.x, pos.z, pos.y + 1.5, 0.6);
+  g.position.set(pos.x, y + 0.35, pos.z);
+  G.scene.add(g);
+  const l = { id, item, group: g, model: m, pos: g.position, spin: Math.random() * 6 };
+  G.loot.push(l);
+  return l;
+}
+function dropLoot(item, pos) {
+  const l = spawnLoot(item, pos);
+  send({ t: 'drop', id: l.id, item, p: pos.toArray() });
+}
+function removeLoot(l) { G.scene.remove(l.group); const i = G.loot.indexOf(l); if (i >= 0) G.loot.splice(i, 1); }
+
+function spawnFloorLoot(seed) {
+  const R = rng(seed ^ 0xF100);
+  for (const b of G.buildings) {
+    if (R() > 0.7) continue;
+    const r = R();
+    const item = r < 0.5 ? weaponItem(WEAPON_POOL[Math.floor(R() * WEAPON_POOL.length)], rollRarity(R)) : r < 0.8 ? consumableItem(R) : ammoItem(['light', 'medium', 'heavy', 'shells'][Math.floor(R() * 4)]);
+    const l = spawnLoot(item, b.front.clone().setY(b.y + 2), 'f' + b.x.toFixed(1) + ',' + b.z.toFixed(1));
+    if (item.kind === 'weapon') spawnLoot(ammoItem(WEAPONS[item.key].ammo), b.front.clone().add(new V3(0.8, b.y + 2, 0.4)), l.id + 'a');
+  }
+}
+
+function openChest(c, broadcast = true) {
+  if (c.opened) return;
+  c.opened = true; c.band.visible = false; c.glow.visible = false;
+  sfx('chest', volAt(c.pos));
+  if (broadcast) send({ t: 'chest', id: c.id });
+  // every client spawns the same contents with the same ids
+  const R = rng((G.matchSeed ^ (c.id * 7919)) >>> 0);
+  const key = WEAPON_POOL[Math.floor(R() * WEAPON_POOL.length)];
+  const items = [weaponItem(key, rollRarity(R, 0.15)), ammoItem(WEAPONS[key].ammo), consumableItem(R)];
+  if (R() < 0.5) items.push(ammoItem(['light', 'medium', 'heavy', 'shells'][Math.floor(R() * 4)]));
+  items.forEach((it, i) => {
+    const a = i * 1.7 + c.group.rotation.y;
+    spawnLoot(it, new V3(c.pos.x + Math.cos(a) * 1.3, c.pos.y + 1.5, c.pos.z + Math.sin(a) * 1.3), 'c' + c.id + '_' + i);
+  });
+}
+
+function pickup(l) {
+  const P = G.player, it = l.item;
+  if (it.kind === 'ammo') { P.ammo[it.type] += it.count; }
+  else if (it.kind === 'item') {
+    const def = CONSUMABLES[it.key];
+    let left = it.count;
+    for (let i = 1; i < 6 && left > 0; i++) {
+      const s = P.inv[i];
+      if (s && s.kind === 'item' && s.key === it.key && s.count < def.stack) { const add = Math.min(left, def.stack - s.count); s.count += add; left -= add; }
+    }
+    if (left > 0) {
+      const empty = P.inv.findIndex((s, i) => i > 0 && !s);
+      if (empty > 0) P.inv[empty] = { ...it, count: left };
+      else if (P.slot > 0) { dropLoot(P.inv[P.slot], P.pos.clone()); P.inv[P.slot] = { ...it, count: left }; }
+      else { UI.toast('Inventory full'); return; }
+    }
+  } else {
+    const empty = P.inv.findIndex((s, i) => i > 0 && !s);
+    if (empty > 0) { P.inv[empty] = { ...it }; if (P.slot === 0 || !P.inv[P.slot]) selectSlot(empty); }
+    else { const s = P.slot > 0 ? P.slot : 1; dropLoot(P.inv[s], P.pos.clone()); P.inv[s] = { ...it }; selectSlot(s); }
+  }
+  sfx('pick', 0.8);
+  send({ t: 'pick', id: l.id });
+  removeLoot(l);
+}
+
+// ---------------------------------------------------------------- inventory / weapons
+export function selectSlot(i) {
+  const P = G.player;
+  if (i < 0 || i > 5) return;
+  if (i > 0 && !P.inv[i]) return;
+  P.slot = i; P.reload = null; P.use = null; P.build = null;
+  P.nextFire = Math.max(P.nextFire, G.time + 0.2);
+}
+const curItem = () => G.player.inv[G.player.slot];
+export function curWeaponDef() { const it = curItem(); return it && it.kind === 'weapon' ? WEAPONS[it.key] : null; }
+
+function startReload() {
+  const P = G.player, it = curItem(), w = curWeaponDef();
+  if (!w || w.kind !== 'gun' || P.reload || it.inMag >= w.mag || P.ammo[w.ammo] <= 0) return;
+  P.reload = { t: 0, total: w.reload }; sfx('reload', 0.6);
+}
+
+function camDir(spread = 0) {
+  const d = new V3(); G.camera.getWorldDirection(d);
+  if (spread > 0) {
+    const r = new V3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize().multiplyScalar(Math.random() * spread);
+    d.add(r).normalize();
+  }
+  return d;
+}
+const shootTargets = () => G.bots.filter(b => b.alive);
+
+function playerFire() {
+  const P = G.player, it = curItem();
+  if (!it || P.reload || P.use) return;
+  if (it.kind === 'item') { startUse(); return; }
+  const w = WEAPONS[it.key];
+  if (G.time < P.nextFire) return;
+  if (w.kind === 'melee') {
+    P.nextFire = G.time + 1 / w.rate; P.swing = 1;
+    const origin = P.pos.clone().add(new V3(0, 1.5, 0)), d = camDir();
+    const hit = raycast(origin, d, w.range, shootTargets());
+    if (hit.type === 'tree') {
+      const t = hit.ref; t.hp -= 25; P.mats = Math.min(999, P.mats + 12); sfx('chop', 1); puff(hit.point, 0xc9a26b, 0.5);
+      if (t.hp <= 0) { setTreeAlive(t, false); send({ t: 'tree', i: t.id }); }
+    } else if (hit.type === 'crate' || hit.type === 'building') { P.mats = Math.min(999, P.mats + 4); sfx('chop', 0.8); puff(hit.point, 0xcccccc, 0.4); }
+    else if (hit.type === 'piece') { damagePiece(hit.ref, 50); sfx('chop', 1); }
+    else if (hit.type === 'char') hitChar(hit.ref, w.dmg, false, hit.point);
+    return;
+  }
+  if (it.inMag <= 0) { startReload(); return; }
+  if (!(it.key === 'ar' || it.key === 'smg') && !input.lmbPressed) return; // semi-auto
+  P.nextFire = G.time + 1 / w.rate; it.inMag--; P.lastShotT = G.time;
+  const moving = Math.hypot(P.vel.x, P.vel.z) > 1;
+  const spread = lerp(w.spreadHip, w.spreadAim, P.aimT) + P.bloom + (moving ? 0.012 : 0) + (P.onGround ? 0 : 0.04);
+  const muzzle = P.model.muzzleWorld(new V3());
+  const camPos = G.camera.position;
+  const ends = [];
+  const mult = RARITY[it.rarity].mult;
+  for (let k = 0; k < w.pellets; k++) {
+    const d = camDir(spread);
+    const skip = camPos.distanceTo(P.pos.clone().add(new V3(0, 1.5, 0)));
+    const start = camPos.clone().addScaledVector(d, skip);
+    const aim = raycast(start, d, w.range, shootTargets());
+    const dir2 = aim.point.clone().sub(muzzle); const L = dir2.length(); dir2.normalize();
+    const hit = raycast(muzzle, dir2, L + 0.3, shootTargets());
+    ends.push(hit.point.toArray());
+    tracer(muzzle, hit.point);
+    let dmg = w.dmg * mult;
+    if (w.pellets > 1 || it.key === 'smg') dmg *= clamp(1 - (hit.dist - w.range * 0.35) / w.range, 0.35, 1);
+    if (hit.type === 'char') hitChar(hit.ref, dmg * (hit.head ? w.head : 1), hit.head, hit.point);
+    else if (hit.type === 'piece') { damagePiece(hit.ref, dmg); puff(hit.point, 0xd8b080, 0.4); }
+    else if (hit.type === 'tree') { hit.ref.hp -= dmg * 0.2; puff(hit.point, 0xa08060, 0.35); }
+    else if (hit.type !== 'none') puff(hit.point, 0xdddddd, 0.35);
+  }
+  puff(muzzle, 0xffd27a, 0.5, 0.05);
+  sfx('shot', 1, it.key);
+  send({ t: 'shot', a: muzzle.toArray(), e: ends, k: it.key });
+  P.bloom = Math.min(0.06, P.bloom + (it.key === 'sniper' ? 0.05 : 0.012));
+  P.pitch = clamp(P.pitch + w.recoil * (0.6 + Math.random() * 0.4), -1.3, 1.3);
+  P.yaw += (Math.random() - 0.5) * w.recoil * 0.4;
+  if (it.inMag <= 0) startReload();
+}
+
+function hitChar(ent, dmg, head, point) {
+  dmg = Math.round(dmg);
+  UI.damageNumber(point, dmg, head);
+  sfx(head ? 'head' : 'hit', 0.7);
+  if (ent.isBot) {
+    if (isGuest()) { send({ t: 'bhit', i: ent.id, d: dmg, h: head }); UI.hitmarker(head, false); }
+    else { const killed = damageBot(ent, dmg, G.player, head); UI.hitmarker(head, killed); }
+  }
+}
+
+function startUse() {
+  const P = G.player, it = curItem(), def = CONSUMABLES[it.key];
+  if (def.heal && P.hp >= def.cap) { UI.toast('Health is already full'); P.nextFire = G.time + 0.5; return; }
+  if (def.shield && P.shield >= def.cap) { UI.toast('Shield is already full'); P.nextFire = G.time + 0.5; return; }
+  P.use = { t: 0, total: def.time, slot: P.slot, name: def.name };
+}
+function finishUse() {
+  const P = G.player, it = P.inv[P.use.slot], def = CONSUMABLES[it.key];
+  if (def.heal) P.hp = Math.min(def.cap, Math.max(P.hp, P.hp + def.heal));
+  if (def.shield) P.shield = Math.min(def.cap, Math.max(P.shield, P.shield + def.shield));
+  it.count--; if (it.count <= 0) { P.inv[P.use.slot] = null; P.slot = 0; }
+  P.use = null; sfx('pick', 0.6);
+}
+
+// ---------------------------------------------------------------- damage
+export function damagePlayer(dmg, attacker) {
+  const P = G.player;
+  if (!P.alive || G.match.over) return;
+  if (attacker !== 'storm' && P.shield > 0) { const s = Math.min(P.shield, dmg); P.shield -= s; dmg -= s; }
+  P.hp -= dmg;
+  UI.damageFlash(attacker === 'storm' ? 0.25 : 0.6);
+  sfx('hurt', 0.5);
+  if (attacker && attacker.pos) UI.damageDirection(Math.atan2(attacker.pos.x - P.pos.x, attacker.pos.z - P.pos.z));
+  if (P.hp <= 0) {
+    P.hp = 0; P.alive = false; P.deathT = 0; P.build = null; P.use = null;
+    const by = attacker === 'storm' ? 'the storm' : (attacker && attacker.name) || 'someone';
+    const msg = `${by === 'the storm' ? 'The storm' : by} eliminated ${Net.connected ? (Net.host ? 'Host' : 'Friend') : 'You'}`;
+    UI.feed(attacker === 'storm' ? 'You were lost to the storm' : `${by} eliminated You`);
+    send({ t: 'feed', s: msg });
+    // drop inventory
+    for (let i = 1; i < 6; i++) if (P.inv[i]) { dropLoot(P.inv[i], P.pos.clone().add(new V3(Math.cos(i) * 1.2, 1, Math.sin(i) * 1.2))); P.inv[i] = null; }
+    if (!(Net.connected && G.remote && G.remote.alive)) endMatch(false);
+    else { UI.toast('You are out. Your friend is still in the fight.'); setTimeout(() => { if (!G.match.over) endMatch(false); }, 4000); }
+  }
+}
+
+function damageBot(b, dmg, attacker, head) {
+  if (!b.alive) return false;
+  if (b.shield > 0) { const s = Math.min(b.shield, dmg); b.shield -= s; dmg -= s; }
+  b.hp -= dmg; b.lastHurt = G.time; b.attacker = attacker;
+  if (attacker && attacker !== 'storm' && attacker.pos && (!b.target || Math.random() < 0.5)) { b.target = attacker; b.lastSeen = G.time; }
+  if (b.hp <= 0) { killBot(b, attacker); return true; }
+  return false;
+}
+
+function killBot(b, attacker) {
+  b.alive = false; b.deathT = 0;
+  const byName = attacker === 'storm' ? null : attacker === G.player ? 'You' : attacker === G.remote ? 'Friend' : attacker ? attacker.name : null;
+  const msg = byName ? `${byName} eliminated ${b.name}` : `${b.name} was lost to the storm`;
+  UI.feed(msg);
+  send({ t: 'feed', s: byName === 'You' ? `Host eliminated ${b.name}` : byName === 'Friend' ? `You eliminated ${b.name}` : msg });
+  if (attacker === G.player) { G.player.kills++; sfx('kill', 0.6); }
+  if (attacker === G.remote) send({ t: 'kill' });
+  if (!isGuest()) {
+    dropLoot({ ...b.weapon, inMag: WEAPONS[b.weapon.key].mag }, b.pos.clone().add(new V3(0.6, 1, 0)));
+    dropLoot(ammoItem(WEAPONS[b.weapon.key].ammo), b.pos.clone().add(new V3(-0.6, 1, 0.4)));
+    if (Math.random() < 0.5) dropLoot(consumableItem(Math.random), b.pos.clone().add(new V3(0, 1, -0.7)));
+    checkVictory();
+  }
+}
+
+function checkVictory() {
+  if (G.match.over) return;
+  if (G.bots.some(b => b.alive)) return;
+  if (G.player.alive || (Net.connected && G.remote && G.remote.alive)) { send({ t: 'win' }); endMatch(true); }
+}
+
+// ---------------------------------------------------------------- building
+const PIECE_HP = { wall: 150, floor: 140, ramp: 140 };
+const DIRS = { E: [1, 0], W: [-1, 0], S: [0, 1], N: [0, -1] };
+const RAMP_ROT = { N: 0, E: -Math.PI / 2, W: Math.PI / 2, S: Math.PI };
+const COST = 10;
+
+function pieceKey(type, cx, cz, y0, dir) {
+  const yk = Math.round(y0 * 2);
+  if (type === 'wall') {
+    if (dir === 'E') return `w:x:${cx + 1}:${cz}:${yk}`;
+    if (dir === 'W') return `w:x:${cx}:${cz}:${yk}`;
+    if (dir === 'S') return `w:z:${cx}:${cz + 1}:${yk}`;
+    return `w:z:${cx}:${cz}:${yk}`;
+  }
+  return `${type[0]}:${cx}:${cz}:${yk}`;
+}
+
+function pieceUnder(pos) {
+  for (const r of G.ramps) {
+    if (r.dead) continue;
+    if (pos.x >= r.minX && pos.x <= r.maxX && pos.z >= r.minZ && pos.z <= r.maxZ && Math.abs(rampHeight(r, pos.x, pos.z) - pos.y) < 0.35) return r.piece;
+  }
+  for (const c of G.colliders) {
+    if (c.kind !== 'piece' || c.ref.type !== 'floor' || c.dead) continue;
+    if (pos.x >= c.minX && pos.x <= c.maxX && pos.z >= c.minZ && pos.z <= c.maxZ && Math.abs(c.maxY - pos.y) < 0.3) return c.ref;
+  }
+  return null;
+}
+
+function buildTarget(type, ent = G.player) {
+  const fx = -Math.sin(ent.yaw), fz = -Math.cos(ent.yaw);
+  const dir = Math.abs(fx) > Math.abs(fz) ? (fx > 0 ? 'E' : 'W') : (fz > 0 ? 'S' : 'N');
+  const pcx = Math.floor(ent.pos.x / CELL), pcz = Math.floor(ent.pos.z / CELL);
+  const under = pieceUnder(ent.pos);
+  let base;
+  if (under && under.type === 'ramp') {
+    const t = clamp(((ent.pos.x - (under.cx * CELL + 2)) * DIRS[under.dir][0] + (ent.pos.z - (under.cz * CELL + 2)) * DIRS[under.dir][1]) / CELL + 0.5, 0, 1);
+    base = under.dir === dir ? under.y0 + LEVEL_H : under.y0 + (t > 0.5 ? LEVEL_H : 0);
+  } else if (under) base = under.y0;
+  else base = Math.floor(ent.pos.y * 4) / 4 - 0.15;
+  const pitch = ent.pitch || 0;
+  if (type === 'wall') return { type, cx: pcx, cz: pcz, y0: base + (pitch > 0.55 ? LEVEL_H : 0), dir };
+  const [sx, sz] = DIRS[dir];
+  if (type === 'floor') return { type, cx: pcx + sx, cz: pcz + sz, y0: base + (pitch > 0.35 ? LEVEL_H : 0), dir };
+  return { type, cx: pcx + sx, cz: pcz + sz, y0: base, dir };
+}
+
+function pieceTransform(type, cx, cz, y0, dir) {
+  // returns {pos, size, rotY, rampTilt} in world units
+  if (type === 'wall') {
+    const ex = dir === 'E' ? cx + 1 : cx, ez = dir === 'S' ? cz + 1 : cz;
+    if (dir === 'E' || dir === 'W') return { pos: new V3(ex * CELL, y0 + LEVEL_H / 2, cz * CELL + CELL / 2), size: new V3(0.25, LEVEL_H, CELL) };
+    return { pos: new V3(cx * CELL + CELL / 2, y0 + LEVEL_H / 2, ez * CELL), size: new V3(CELL, LEVEL_H, 0.25) };
+  }
+  if (type === 'floor') return { pos: new V3(cx * CELL + CELL / 2, y0 - 0.125, cz * CELL + CELL / 2), size: new V3(CELL, 0.25, CELL) };
+  const L = Math.hypot(CELL, LEVEL_H);
+  return { pos: new V3(cx * CELL + CELL / 2, y0 + LEVEL_H / 2, cz * CELL + CELL / 2), size: new V3(CELL, 0.25, L), rotY: RAMP_ROT[dir], tilt: Math.atan2(LEVEL_H, CELL) };
+}
+
+function pieceValid(t) {
+  if (G.pieces.has(pieceKey(t.type, t.cx, t.cz, t.y0, t.dir))) return false;
+  const tr = pieceTransform(t.type, t.cx, t.cz, t.y0, t.dir);
+  for (const c of G.colliders) if (c.kind === 'building' && tr.pos.x > c.minX && tr.pos.x < c.maxX && tr.pos.z > c.minZ && tr.pos.z < c.maxZ && tr.pos.y < c.maxY) return false;
+  return true;
+}
+
+const boxGeoCache = {};
+function pieceGeometry(type, size) {
+  const k = type + size.x + size.y + size.z;
+  if (boxGeoCache[k]) return boxGeoCache[k];
+  const g = new THREE.BoxGeometry(size.x, size.y, size.z);
+  const uv = g.attributes.uv;
+  const dims = [[size.z, size.y], [size.z, size.y], [size.x, size.z], [size.x, size.z], [size.x, size.y], [size.x, size.y]];
+  for (let f = 0; f < 6; f++) for (let v = 0; v < 4; v++) { const i = f * 4 + v; uv.setXY(i, uv.getX(i) * dims[f][0] / 2, uv.getY(i) * dims[f][1] / 2); }
+  return (boxGeoCache[k] = g);
+}
+
+export function placePiece(type, cx, cz, y0, dir, owner, broadcast = true) {
+  const key = pieceKey(type, cx, cz, y0, dir);
+  if (G.pieces.has(key)) return null;
+  const tr = pieceTransform(type, cx, cz, y0, dir);
+  const mesh = new THREE.Mesh(pieceGeometry(type, tr.size), G.pieceMat.clone());
+  mesh.castShadow = mesh.receiveShadow = G.q.shadows;
+  let obj = mesh;
+  if (type === 'ramp') { obj = new THREE.Group(); mesh.rotation.x = tr.tilt; obj.add(mesh); obj.rotation.y = tr.rotY; }
+  obj.position.copy(tr.pos);
+  G.scene.add(obj);
+  const p = { key, type, cx, cz, y0, dir, hp: PIECE_HP[type], maxHp: PIECE_HP[type], mesh: obj, mat: mesh.material };
+  if (type === 'ramp') {
+    const [dx, dz] = DIRS[dir];
+    p.ramp = { piece: p, cx: tr.pos.x, cz: tr.pos.z, dx, dz, y0, minX: cx * CELL, maxX: cx * CELL + CELL, minZ: cz * CELL, maxZ: cz * CELL + CELL };
+    G.ramps.push(p.ramp);
+  } else {
+    p.col = { minX: tr.pos.x - tr.size.x / 2, maxX: tr.pos.x + tr.size.x / 2, minY: tr.pos.y - tr.size.y / 2, maxY: tr.pos.y + tr.size.y / 2,
+      minZ: tr.pos.z - tr.size.z / 2, maxZ: tr.pos.z + tr.size.z / 2, kind: 'piece', ref: p };
+    G.colliders.push(p.col);
+  }
+  G.pieces.set(key, p);
+  sfx('build', volAt(tr.pos));
+  if (broadcast) send({ t: 'build', type, cx, cz, y0, dir });
+  return p;
+}
+function tintPiece(p) { const k = 0.45 + 0.55 * (p.hp / p.maxHp); p.mat.color.setRGB(k, k, k); }
+function damagePiece(p, dmg) {
+  if (isGuest() && false) return;
+  p.hp -= dmg;
+  if (p.hp <= 0) removePiece(p, true);
+  else { tintPiece(p); send({ t: 'pdmg', k: p.key, hp: p.hp }); }
+}
+function removePiece(p, broadcast) {
+  G.scene.remove(p.mesh); G.pieces.delete(p.key);
+  if (p.col) { p.col.dead = true; G.colliders.splice(G.colliders.indexOf(p.col), 1); }
+  if (p.ramp) { p.ramp.dead = true; G.ramps.splice(G.ramps.indexOf(p.ramp), 1); }
+  puff(p.mesh.position.clone(), 0xc9a26b, 2.5, 0.25);
+  if (broadcast) send({ t: 'pdel', k: p.key });
+}
+
+function updateBuild() {
+  const P = G.player, gh = G.ghost;
+  if (!P.build || !P.alive) { gh.visible = false; return; }
+  const t = buildTarget(P.build);
+  const tr = pieceTransform(t.type, t.cx, t.cz, t.y0, t.dir);
+  gh.visible = true; gh.position.copy(tr.pos); gh.scale.copy(tr.size);
+  gh.rotation.set(0, 0, 0);
+  if (t.type === 'ramp') { gh.rotation.order = 'YXZ'; gh.rotation.set(tr.tilt, tr.rotY, 0); }
+  const ok = pieceValid(t) && P.mats >= COST;
+  gh.material.color.setHex(ok ? 0x5ad0ff : 0xff5a5a);
+  if (input.lmb && ok) {
+    const k = pieceKey(t.type, t.cx, t.cz, t.y0, t.dir);
+    if (k !== P.lastPlaced || input.lmbPressed) { if (placePiece(t.type, t.cx, t.cz, t.y0, t.dir, P)) { P.mats -= COST; P.lastPlaced = k; } }
+  }
+}
+
+// ---------------------------------------------------------------- storm
+function initStorm(seed) {
+  const R = rng((seed ^ 0x5eed) >>> 0);
+  let cx = 0, cz = 0, r = 420;
+  const circles = [];
+  for (const ph of STORM_PHASES) {
+    let nx = cx, nz = cz, tries = 0;
+    do { const a = R() * Math.PI * 2, d = R() * Math.max(0, r - ph.r) * 0.85; nx = cx + Math.cos(a) * d; nz = cz + Math.sin(a) * d; }
+    while (terrainHeight(nx, nz) < 2 && tries++ < 40);
+    circles.push({ x: nx, z: nz, r: ph.r }); cx = nx; cz = nz; r = ph.r;
+  }
+  G.storm = { circles, cur: { x: 0, z: 0, r: 420 }, next: circles[0], state: 'wait', left: 0, dps: 1, tick: 0, phase: 0 };
+  G.stormWall.visible = true;
+}
+function updateStorm(dt) {
+  const S = G.storm; if (!S) return;
+  let t = G.time - G.match.start;
+  let from = { x: 0, z: 0, r: 420 }, dps = 1;
+  S.state = 'final';
+  for (let i = 0; i < STORM_PHASES.length; i++) {
+    const ph = STORM_PHASES[i], to = S.circles[i];
+    if (t < ph.wait) { S.cur = { ...from }; S.state = 'wait'; S.left = ph.wait - t; S.next = to; S.phase = i; break; }
+    t -= ph.wait;
+    if (t < ph.shrink) { const k = t / ph.shrink; S.cur = { x: lerp(from.x, to.x, k), z: lerp(from.z, to.z, k), r: lerp(from.r, to.r, k) }; S.state = 'shrink'; S.left = ph.shrink - t; S.next = to; S.phase = i; dps = ph.dps; break; }
+    t -= ph.shrink; from = to; dps = ph.dps; S.cur = { ...to }; S.next = null;
+  }
+  S.dps = dps;
+  G.stormWall.position.set(S.cur.x, 100, S.cur.z);
+  G.stormWall.scale.set(Math.max(S.cur.r, 0.1), 320, Math.max(S.cur.r, 0.1));
+  G.stormWall.material.map.offset.x += dt * 0.01;
+  S.tick += dt;
+  if (S.tick >= 1) {
+    S.tick -= 1;
+    const P = G.player;
+    if (P.alive && !P.skydive && outside(P.pos)) damagePlayer(dps, 'storm');
+    if (!isGuest()) for (const b of G.bots) if (b.alive && outside(b.pos)) damageBot(b, dps, 'storm');
+  }
+}
+export const outside = (p) => G.storm && Math.hypot(p.x - G.storm.cur.x, p.z - G.storm.cur.z) > G.storm.cur.r;
+
+// ---------------------------------------------------------------- bots
+const BOT_TINTS = [0xffd0b0, 0xb8c8ff, 0xffb0b0, 0xd8b8ff, 0xfff0a0, 0xb0f0ff, 0xe0e0e0, 0xffc8e8];
+const PREF_DIST = { pistol: 16, smg: 12, ar: 28, shotgun: 6, sniper: 70 };
+const ANIMS = ['Idle', 'Walk', 'Run'];
+
+function spawnBots(seed) {
+  const R = rng((seed ^ 0xB075) >>> 0);
+  const n = G.q.bots;
+  for (let i = 0; i < n; i++) {
+    let x, z, tries = 0;
+    do {
+      if (R() < 0.6) { const p = POIS[Math.floor(R() * POIS.length)]; const a = R() * 6.28, d = R() * p.r; x = p.x + Math.cos(a) * d; z = p.z + Math.sin(a) * d; }
+      else { x = (R() * 2 - 1) * 320; z = (R() * 2 - 1) * 320; }
+    } while ((terrainHeight(x, z) < 1.5 || insideBuilding(x, z)) && tries++ < 50);
+    const key = WEAPON_POOL[Math.floor(R() * WEAPON_POOL.length)];
+    const b = {
+      isBot: true, id: i, name: BOT_NAMES[i % BOT_NAMES.length], pos: new V3(x, terrainHeight(x, z), z), vel: new V3(), yaw: R() * 6.28, aimPitch: 0,
+      hp: 100, shield: R() < 0.4 ? 50 : 0, alive: true, weapon: weaponItem(key, rollRarity(R)),
+      target: null, goal: null, think: R(), nextShot: 0, strafe: 1, lastSeen: -10, canSee: false, onGround: true, deathT: 0, lastBuild: -10, lastHurt: -10,
+      stuck: 0, anim: 'Idle', netPos: null,
+      model: new CharacterModel(G.scene, { tint: BOT_TINTS[i % BOT_TINTS.length], shadows: false }),
+    };
+    b.inMag = WEAPONS[key].mag;
+    b.model.setWeapon(key, b.weapon.rarity);
+    G.bots.push(b);
+  }
+}
+function insideBuilding(x, z) { return G.colliders.some(c => c.kind === 'building' && x > c.minX - 1 && x < c.maxX + 1 && z > c.minZ - 1 && z < c.maxZ + 1); }
+
+function botCandidates(b) {
+  const list = [];
+  const P = G.player;
+  if (P.alive && !(P.skydive && P.pos.y - terrainHeight(P.pos.x, P.pos.z) > 25)) list.push(P);
+  if (Net.connected && G.remote && G.remote.alive && !G.remote.skydive) list.push(G.remote);
+  for (const o of G.bots) if (o !== b && o.alive) list.push(o);
+  return list;
+}
+function canSee(b, t) {
+  const eye = b.pos.clone().add(new V3(0, 1.55, 0));
+  const tp = t.pos.clone().add(new V3(0, 1.2, 0));
+  const d = tp.clone().sub(eye); const L = d.length(); d.normalize();
+  const hit = raycast(eye, d, L, []);
+  return hit.dist >= L - 0.6;
+}
+function botThink(b) {
+  const range = b.weapon.key === 'sniper' ? 130 : 75;
+  let best = null, bestD = range;
+  for (const c of botCandidates(b)) {
+    const d = c.pos.distanceTo(b.pos);
+    if (d < bestD && (c === b.target || d < range * 0.85)) { best = c; bestD = d; }
+  }
+  b.canSee = false;
+  if (best && canSee(b, best)) {
+    if (b.target !== best) b.nextShot = Math.max(b.nextShot, G.time + 0.9 + Math.random() * 0.9); // reaction time
+    b.target = best; b.lastSeen = G.time; b.canSee = true;
+  }
+  else if (b.target && (!b.target.alive || G.time - b.lastSeen > 4)) b.target = null;
+  if (b.target && b.target.alive && b.target !== best && G.time - b.lastSeen < 4 && b.target.pos.distanceTo(b.pos) < range) b.canSee = canSee(b, b.target);
+  if (Math.random() < 0.3) b.strafe *= -1;
+  // get out of the storm / roam
+  const S = G.storm;
+  if (!b.target) {
+    const safe = S && S.next ? S.next : S ? S.cur : null;
+    const outsideNext = safe && Math.hypot(b.pos.x - safe.x, b.pos.z - safe.z) > safe.r * 0.9;
+    if (outsideNext && (!b.goal || b.goal.storm !== true)) {
+      const a = Math.random() * 6.28, d = Math.random() * safe.r * 0.6;
+      b.goal = { x: safe.x + Math.cos(a) * d, z: safe.z + Math.sin(a) * d, storm: true };
+    } else if (!b.goal || Math.hypot(b.goal.x - b.pos.x, b.goal.z - b.pos.z) < 3) {
+      if (Math.random() < 0.35) { b.goal = null; return; }
+      const a = Math.random() * 6.28, d = 20 + Math.random() * 60;
+      b.goal = { x: clamp(b.pos.x + Math.cos(a) * d, -360, 360), z: clamp(b.pos.z + Math.sin(a) * d, -360, 360) };
+    }
+  }
+  // panic-build a wall toward whoever is hurting them
+  if (b.attacker && b.attacker.pos && G.time - b.lastHurt < 0.6 && G.time - b.lastBuild > 5 && Math.random() < 0.45) {
+    b.lastBuild = G.time;
+    const ent = { pos: b.pos, yaw: Math.atan2(-(b.attacker.pos.x - b.pos.x), -(b.attacker.pos.z - b.pos.z)), pitch: 0 };
+    const t = buildTarget('wall', ent);
+    if (pieceValid(t)) placePiece('wall', t.cx, t.cz, t.y0, t.dir, b);
+  }
+}
+
+function botShoot(b) {
+  const w = WEAPONS[b.weapon.key], t = b.target;
+  if (b.inMag <= 0) { b.inMag = w.mag; b.nextShot = G.time + w.reload; return; }
+  b.inMag--;
+  b.nextShot = G.time + (1 / w.rate) * (1.8 + Math.random() * 1.4) + (w.rate > 5 && Math.random() < 0.15 ? 0.9 : 0);
+  const muzzle = b.model.muzzleWorld(new V3());
+  const dist = t.pos.distanceTo(b.pos);
+  const moving = t.vel ? Math.hypot(t.vel.x, t.vel.z) > 3 : false;
+  const acc = clamp(0.45 - dist / (w.range * 0.8), 0.04, 0.4) * (moving ? 0.65 : 1);
+  const chars = [t];
+  let endFirst = null;
+  for (let k = 0; k < w.pellets; k++) {
+    const aim = t.pos.clone().add(new V3(0, Math.random() < 0.12 ? 1.65 : 1.1, 0));
+    if (Math.random() > acc) aim.add(new V3((Math.random() - 0.5) * 3, (Math.random() - 0.2) * 2, (Math.random() - 0.5) * 3));
+    const d = aim.sub(muzzle); const L = d.length() + 2; d.normalize();
+    const hit = raycast(muzzle, d, Math.min(L, w.range), chars);
+    if (!endFirst) endFirst = hit.point;
+    if (k < 3) tracer(muzzle, hit.point, 0xff9a7a);
+    let dmg = w.dmg * RARITY[b.weapon.rarity].mult * 0.55;
+    if (w.pellets > 1) dmg *= clamp(1 - (hit.dist - w.range * 0.35) / w.range, 0.35, 1);
+    if (hit.type === 'char') {
+      dmg *= hit.head ? w.head : 1;
+      if (hit.ref === G.player) damagePlayer(Math.round(dmg), b);
+      else if (hit.ref === G.remote) send({ t: 'dmg', d: Math.round(dmg), by: b.name });
+    } else if (hit.type === 'piece') damagePiece(hit.ref, dmg);
+  }
+  // bots also hurt each other when they fight
+  if (t.isBot && Math.random() < acc) damageBot(t, w.dmg * w.pellets * 0.35 * RARITY[b.weapon.rarity].mult, b, false);
+  sfx('shot', volAt(muzzle) * 0.8, b.weapon.key);
+  if (endFirst) send({ t: 'bshot', a: muzzle.toArray(), e: endFirst.toArray(), k: b.weapon.key });
+}
+
+function updateBot(b, dt, frame) {
+  const camD = b.pos.distanceTo(G.camera.position);
+  const visible = camD < G.q.view;
+  b.model.root.visible = visible || !b.alive && b.deathT < 3;
+  if (!b.alive) {
+    b.deathT += dt;
+    b.model.tilt.rotation.x = Math.min(1.45, b.deathT * 4);
+    b.model.update(dt, b.pos, b.yaw, 0, false);
+    if (b.deathT > 4) b.model.root.visible = false;
+    return;
+  }
+  if (isGuest()) {
+    if (b.netPos) b.pos.lerp(b.netPos, Math.min(1, dt * 12));
+  } else {
+    b.think -= dt;
+    if (b.think <= 0) { b.think = 0.28 + Math.random() * 0.2; botThink(b); }
+    const wish = new V3();
+    let speed = 4.6;
+    if (b.target && b.target.alive) {
+      const to = b.target.pos.clone().sub(b.pos); to.y = 0; const dist = to.length(); to.normalize();
+      const pref = PREF_DIST[b.weapon.key];
+      if (!b.canSee || dist > pref * 1.25) wish.add(to); else if (dist < pref * 0.6) wish.sub(to);
+      wish.addScaledVector(new V3(-to.z, 0, to.x), b.strafe * 0.9);
+      b.yaw = Math.atan2(-to.x, -to.z);
+      b.aimPitch = Math.atan2(b.target.pos.y - b.pos.y, dist);
+      speed = 3.6;
+      if (b.canSee && G.time >= b.nextShot && dist < WEAPONS[b.weapon.key].range) botShoot(b);
+    } else if (b.goal) {
+      wish.set(b.goal.x - b.pos.x, 0, b.goal.z - b.pos.z);
+      b.aimPitch = 0;
+    }
+    if (wish.lengthSq() > 0.01) {
+      wish.normalize();
+      if (!b.target) b.yaw = Math.atan2(-wish.x, -wish.z);
+    }
+    b.vel.x = lerp(b.vel.x, wish.x * speed, Math.min(1, dt * 8));
+    b.vel.z = lerp(b.vel.z, wish.z * speed, Math.min(1, dt * 8));
+    const before = b.pos.clone();
+    stepBody(b, dt);
+    const moved = Math.hypot(b.pos.x - before.x, b.pos.z - before.z);
+    if (wish.lengthSq() > 0.01 && moved < speed * dt * 0.3) { b.stuck += dt; if (b.stuck > 0.6) { b.stuck = 0; if (b.onGround) b.vel.y = 7; b.goal = null; b.strafe *= -1; } }
+    else b.stuck = 0;
+  }
+  // animation
+  const hs = isGuest() ? (b.netAnim || 0) : Math.hypot(b.vel.x, b.vel.z);
+  const anim = isGuest() ? ANIMS[b.netAnim || 0] : hs < 0.5 ? 'Idle' : b.target ? 'Walk' : 'Run';
+  b.anim = anim;
+  b.model.play(anim);
+  const animate = visible && (camD < 60 || frame % 3 === b.id % 3);
+  b.model.update(animate && camD >= 60 ? dt * 3 : dt, b.pos, b.yaw, b.aimPitch, animate);
+}
+
+function applyBotState(b, s) {
+  // [id, x, y, z, yaw, anim, alive, pitch, weaponKeyIndex]
+  if (!b.netPos) b.netPos = new V3();
+  b.netPos.set(s[1], s[2], s[3]); b.yaw = s[4]; b.netAnim = s[5]; b.aimPitch = s[7];
+  if (b.alive && !s[6]) { b.alive = false; b.deathT = 0; }
+}
+let botSendT = 0;
+function sendBots(dt) {
+  if (!(Net.connected && Net.host)) return;
+  botSendT += dt; if (botSendT < 0.1) return; botSendT = 0;
+  send({ t: 'bots', b: G.bots.map(b => [b.id, +b.pos.x.toFixed(2), +b.pos.y.toFixed(2), +b.pos.z.toFixed(2), +b.yaw.toFixed(2), ANIMS.indexOf(b.anim), b.alive, +b.aimPitch.toFixed(2)]) });
+}
+
+// shared character physics for bots
+function stepBody(e, dt) {
+  const prevY = e.pos.y;
+  e.vel.y -= 22 * dt;
+  e.pos.addScaledVector(e.vel, dt);
+  resolveCollisions(e.pos, PLAYER_R);
+  const g = groundHeight(e.pos.x, e.pos.z, Math.max(prevY, e.pos.y));
+  if (e.pos.y <= g) { e.pos.y = g; e.vel.y = 0; e.onGround = true; }
+  else if (e.onGround && e.pos.y - g < 0.5 && e.vel.y <= 0) { e.pos.y = g; e.vel.y = 0; }
+  else e.onGround = false;
+  if (e.pos.y < WORLD.water - 1.2) { e.pos.y = WORLD.water - 1.2; e.vel.y = 0; e.onGround = true; }
+}
+
+// ---------------------------------------------------------------- player update
+function updatePlayer(dt) {
+  const P = G.player, K = input.keys;
+  if (!P.alive) {
+    P.deathT += dt;
+    P.model.tilt.rotation.x = Math.min(1.45, P.deathT * 4);
+    P.model.update(dt, P.pos, P.faceYaw, 0, false);
+    return;
+  }
+  // slots & actions
+  for (let i = 1; i <= 6; i++) if (input.pressed.has('Digit' + i)) selectSlot(i - 1);
+  if (input.wheel) {
+    let s = P.slot; for (let k = 0; k < 6; k++) { s = (s + Math.sign(input.wheel) + 6) % 6; if (s === 0 || P.inv[s]) break; }
+    selectSlot(s); input.wheel = 0;
+  }
+  if (input.pressed.has('KeyQ')) P.build = P.build === 'wall' ? null : 'wall';
+  if (input.pressed.has('KeyC')) P.build = P.build === 'floor' ? null : 'floor';
+  if (input.pressed.has('KeyV')) P.build = P.build === 'ramp' ? null : 'ramp';
+  if (P.build) { P.reload = null; P.use = null; }
+  if (input.pressed.has('KeyR')) startReload();
+
+  // movement
+  const fwd = new V3(-Math.sin(P.yaw), 0, -Math.cos(P.yaw)), right = new V3(Math.cos(P.yaw), 0, -Math.sin(P.yaw));
+  let mz = (K.KeyW ? 1 : 0) - (K.KeyS ? 1 : 0), mx = (K.KeyD ? 1 : 0) - (K.KeyA ? 1 : 0);
+  const wish = fwd.clone().multiplyScalar(mz).addScaledVector(right, mx);
+  if (wish.lengthSq() > 0) wish.normalize();
+  const prevY = P.pos.y;
+  if (P.skydive) {
+    if (!P.glider && (P.pos.y - terrainHeight(P.pos.x, P.pos.z) < 55 || (input.pressed.has('Space') && P.pos.y - terrainHeight(P.pos.x, P.pos.z) < 140))) { P.glider = true; UI.toast('Glider deployed'); }
+    const hs = P.glider ? 13 : 9;
+    P.vel.x = lerp(P.vel.x, wish.x * hs, Math.min(1, dt * 2));
+    P.vel.z = lerp(P.vel.z, wish.z * hs, Math.min(1, dt * 2));
+    P.vel.y = P.glider ? lerp(P.vel.y, -6, Math.min(1, dt * 3)) : Math.max(P.vel.y - 25 * dt, -42);
+  } else {
+    const sprint = K.ShiftLeft && mz > 0 && P.aimT < 0.3 && !P.use;
+    let speed = sprint ? 6.8 : 4.6;
+    if (P.aimT > 0.5) speed = 3.2;
+    if (P.use) speed = 2.4;
+    if (P.swimming) speed *= 0.6;
+    const acc = P.onGround ? 14 : 3;
+    P.vel.x = lerp(P.vel.x, wish.x * speed, Math.min(1, dt * acc));
+    P.vel.z = lerp(P.vel.z, wish.z * speed, Math.min(1, dt * acc));
+    if (input.pressed.has('Space') && (P.onGround || P.swimming)) { P.vel.y = 7.6; P.onGround = false; }
+    P.vel.y -= 22 * dt;
+  }
+  P.pos.addScaledVector(P.vel, dt);
+  resolveCollisions(P.pos, PLAYER_R);
+  // ceiling
+  if (P.vel.y > 0) for (const c of G.colliders) {
+    if (c.dead || (c.kind !== 'piece' && c.kind !== 'building')) continue;
+    if (P.pos.x > c.minX && P.pos.x < c.maxX && P.pos.z > c.minZ && P.pos.z < c.maxZ && P.pos.y + 1.85 > c.minY && prevY + 1.85 <= c.minY + 0.05) { P.pos.y = c.minY - 1.86; P.vel.y = 0; }
+  }
+  const g = groundHeight(P.pos.x, P.pos.z, Math.max(prevY, P.pos.y));
+  P.swimming = false;
+  if (P.pos.y <= g) {
+    P.pos.y = g;
+    if (P.vel.y < 0) P.vel.y = 0;
+    P.onGround = true;
+    if (P.skydive) { P.skydive = false; P.glider = false; UI.toast('Landed. Loot up, the storm is coming.'); }
+  } else if (P.onGround && P.pos.y - g < 0.5 && P.vel.y <= 0) { P.pos.y = g; P.vel.y = 0; }
+  else P.onGround = false;
+  if (P.pos.y < WORLD.water - 1.2) { P.pos.y = WORLD.water - 1.2; P.vel.y = Math.max(P.vel.y, 0); P.onGround = false; P.swimming = true; if (P.skydive) { P.skydive = false; P.glider = false; } }
+
+  // facing: toward camera when aiming/shooting/building, else toward movement
+  const combat = P.aimT > 0.1 || G.time - P.lastShotT < 1.2 || P.build || input.lmb;
+  const hs = Math.hypot(P.vel.x, P.vel.z);
+  let targetYaw = P.faceYaw;
+  if (combat || P.skydive) targetYaw = P.yaw;
+  else if (hs > 0.5) targetYaw = Math.atan2(-P.vel.x, -P.vel.z);
+  let dy = ((targetYaw - P.faceYaw + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
+  P.faceYaw += dy * Math.min(1, dt * 12);
+
+  // actions
+  P.bloom = Math.max(0, P.bloom - dt * 0.08);
+  if (P.reload) { P.reload.t += dt; if (P.reload.t >= P.reload.total) { const it = curItem(), w = curWeaponDef(); if (it && w && w.kind === 'gun') { const take = Math.min(w.mag - it.inMag, P.ammo[w.ammo]); it.inMag += take; P.ammo[w.ammo] -= take; } P.reload = null; } }
+  if (P.use) { P.use.t += dt; if (input.pressed.has('Digit' + (P.slot + 1)) && false) P.use = null; if (P.use && P.use.t >= P.use.total) finishUse(); }
+  if (P.build) updateBuild();
+  else { G.ghost.visible = false; if (input.lmb && !P.skydive) playerFire(); }
+
+  // interact
+  const near = nearestInteract();
+  G.interact = near;
+  if (near && input.pressed.has('KeyE')) { if (near.chest) openChest(near.chest); else pickup(near.loot); }
+  // auto-pickup ammo
+  for (const l of G.loot) if (l.item.kind === 'ammo' && l.pos.distanceTo(P.pos) < 1.7) { pickup(l); break; }
+
+  // animation
+  const it = curItem();
+  P.model.setWeapon(P.build ? null : it && it.kind === 'weapon' ? it.key : null, it && it.rarity);
+  let anim = 'Idle', ts = 1;
+  if (P.skydive) anim = 'Idle';
+  else if (hs > 0.4) {
+    const along = (P.vel.x * -Math.sin(P.faceYaw) + P.vel.z * -Math.cos(P.faceYaw)) / hs;
+    if (P.aimT > 0.5 || hs < 3.5) { anim = 'Walk'; ts = along < -0.3 ? -1 : 1.1; }
+    else { anim = 'Run'; ts = hs / 6.2; }
+  }
+  P.model.play(anim, ts);
+  P.model.tilt.rotation.x = lerp(P.model.tilt.rotation.x, P.skydive ? (P.glider ? -0.3 : -1.25) : 0, Math.min(1, dt * 5));
+  // pickaxe swing animation
+  P.swing = Math.max(0, P.swing - dt * 4);
+  const pitch = it && it.key === 'pickaxe' ? -0.4 - Math.sin(P.swing * Math.PI) * 1.4 : P.pitch;
+  P.model.update(dt, P.pos, P.faceYaw, pitch);
+  updateGrass(P.pos.x, P.pos.z);
+}
+
+function nearestInteract() {
+  const P = G.player; let best = null, bd = 2.6;
+  for (const c of G.chests) { if (c.opened) continue; const d = c.pos.distanceTo(P.pos); if (d < bd) { bd = d; best = { chest: c }; } }
+  if (best) return best;
+  bd = 2.3;
+  for (const l of G.loot) { if (l.item.kind === 'ammo') continue; const d = l.pos.distanceTo(P.pos); if (d < bd) { bd = d; best = { loot: l }; } }
+  return best;
+}
+
+// ---------------------------------------------------------------- remote player
+function updateRemote(dt) {
+  const r = G.remote; if (!r) return;
+  r.model.root.visible = Net.connected && G.match.running && (r.alive || r.deathT < 4);
+  if (!r.alive) { r.deathT = (r.deathT || 0) + dt; r.model.tilt.rotation.x = Math.min(1.45, r.deathT * 4); r.model.update(dt, r.pos, r.yaw, 0, false); return; }
+  r.deathT = 0;
+  r.vel = r.target.clone().sub(r.pos).multiplyScalar(10);
+  r.pos.lerp(r.target, Math.min(1, dt * 12));
+  r.model.play(r.anim || 'Idle');
+  r.model.tilt.rotation.x = r.skydive ? -1.0 : 0;
+  r.model.update(dt, r.pos, r.yaw, r.pitch);
+}
+let stateT = 0;
+function sendState(dt) {
+  stateT += dt; if (stateT < 0.066 || !Net.connected) return; stateT = 0;
+  const P = G.player, it = curItem();
+  send({ t: 'st', p: [+P.pos.x.toFixed(2), +P.pos.y.toFixed(2), +P.pos.z.toFixed(2)], y: +P.faceYaw.toFixed(3), pi: +P.pitch.toFixed(2), a: P.model.current || 'Idle',
+    w: P.build ? null : it && it.kind === 'weapon' ? it.key : null, r: it && it.rarity || 0, al: P.alive, sk: P.skydive });
+}
+
+// ---------------------------------------------------------------- camera
+const _camHit = new V3();
+function updateCamera(dt) {
+  const P = G.player, cam = G.camera, w = curWeaponDef();
+  const aiming = input.rmb && P.alive && !P.skydive && w && w.kind === 'gun' && !P.build && !P.reload;
+  P.aimT = clamp(P.aimT + (aiming ? 1 : -1) * dt * 7, 0, 1);
+  const zoom = w && w.zoom ? lerp(1, w.zoom, P.aimT) : 1;
+  const fov = THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(BASE_FOV / 2)) / zoom));
+  if (Math.abs(cam.fov - fov) > 0.01) { cam.fov = fov; cam.updateProjectionMatrix(); }
+  const dist = P.skydive ? 7.5 : P.alive ? lerp(3.6, 2.3, P.aimT) : 6;
+  const shoulder = P.skydive ? 0 : lerp(0.85, 0.95, P.aimT);
+  const cp = Math.cos(P.pitch);
+  const fwd = new V3(-Math.sin(P.yaw) * cp, Math.sin(P.pitch), -Math.cos(P.yaw) * cp);
+  const right = new V3(Math.cos(P.yaw), 0, -Math.sin(P.yaw));
+  const pivot = P.pos.clone().add(new V3(0, lerp(1.75, 1.7, P.aimT), 0)).addScaledVector(right, shoulder);
+  const back = fwd.clone().negate();
+  const hit = raycast(pivot, back, dist + 0.3, [], { noTrees: true });
+  const d = Math.max(0.25, Math.min(dist, hit.dist - 0.3));
+  cam.position.copy(pivot).addScaledVector(back, d);
+  const th = terrainHeight(cam.position.x, cam.position.z) + 0.3;
+  if (cam.position.y < th) cam.position.y = th;
+  cam.lookAt(_camHit.copy(pivot).addScaledVector(fwd, 30));
+  const scoped = w && P.inv[P.slot].key === 'sniper' && P.aimT > 0.85;
+  P.model.root.visible = d > 0.7 && !scoped;
+  G.scoped = scoped;
+  // keep the sun's shadow box around the player
+  if (G.sunLight.castShadow) {
+    G.sunLight.position.copy(P.pos).addScaledVector(G.sunDir, 120);
+    G.sunLight.target.position.copy(P.pos);
+  }
+  if (G.sky) G.sky.position.copy(cam.position);
+  // push fog back while high in the air so the island is visible on the drop
+  const alt = Math.max(0, cam.position.y - 40);
+  G.scene.fog.near = G.fogBase[0] + alt * 1.2; G.scene.fog.far = G.fogBase[1] + alt * 2;
+  if (cam.far < G.scene.fog.far + 50) { cam.far = G.scene.fog.far + 50; cam.updateProjectionMatrix(); }
+}
+
+// ---------------------------------------------------------------- main update
+let frame = 0;
+export function update(dt) {
+  frame++;
+  updateFx(dt);
+  if (G.water && G.water.material.normalMap) { G.water.material.normalMap.offset.x += dt * 0.012; G.water.material.normalMap.offset.y += dt * 0.007; }
+  for (const c of G.chests) if (!c.opened) c.glow.material.opacity = 0.55 + Math.sin(G.time * 3 + c.id) * 0.25;
+  for (const l of G.loot) { l.spin += dt; l.model.rotation.y = l.spin; l.model.position.y = Math.sin(l.spin * 2) * 0.06; }
+  if (G.match.running) {
+    updatePlayer(dt);
+    for (const b of G.bots) updateBot(b, dt, frame);
+    updateRemote(dt);
+    if (!isGuest()) checkVictory();
+    updateStorm(dt);
+    sendState(dt); sendBots(dt);
+  }
+  updateCamera(dt);
+  input.pressed.clear(); input.lmbPressed = false;
+}
+
+export function onMouseMove(dx, dy) {
+  const P = G.player; if (!P) return;
+  const zoom = curWeaponDef() && curWeaponDef().zoom ? lerp(1, curWeaponDef().zoom, P.aimT) : 1;
+  P.yaw -= dx * input.sens / zoom;
+  P.pitch = clamp(P.pitch - dy * input.sens / zoom, -1.3, 1.3);
+}

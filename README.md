@@ -1,2 +1,21 @@
-# Fortlight-browser
-This is my browser version 1.01 of fortnite
+# Fortlight
+
+An original browser battle royale prototype built with three.js: skydive onto an island, loot chests, build walls/floors/ramps, fight bots and outlast a shrinking storm. Two players can team up (co-op vs bots) over PeerJS.
+
+## Run locally
+
+It's a static site, so any static server works:
+
+```bash
+python3 -m http.server 8000
+```
+
+Then open http://localhost:8000. GitHub Pages serves it as-is.
+
+## Controls
+
+WASD move · Shift sprint · Space jump / glider · LMB fire / use · RMB aim · R reload · 1–6 / wheel switch slot · E open / pick up · Q wall · C floor · V ramp · M map
+
+## Assets
+
+Loaded at runtime (internet needed): the three.js example soldier with Mixamo animations, and CC0 rocks and textures from Poly Haven. Graphics presets (Low / Medium / High) are in the main menu; Low is the default for low-spec PCs.

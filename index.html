@@ -1,236 +1,115 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <title>Web Battle Royale Prototype</title>
-    <style>
-        body { margin: 0; overflow: hidden; font-family: Arial, sans-serif; background: #111; }
-        #ui { position: absolute; top: 15px; left: 15px; color: white; background: rgba(0,0,0,0.6); padding: 15px; border-radius: 8px; pointer-events: auto; }
-        #crosshair { position: absolute; top: 50%; left: 50%; width: 10px; height: 10px; background: white; border-radius: 50%; transform: translate(-50%, -50%); pointer-events: none; }
-        input, button { padding: 5px; margin-top: 5px; border-radius: 4px; border: none; }
-        button { background: #28a745; color: white; cursor: pointer; font-weight: bold; }
-        button:hover { background: #218838; }
-        .controls { font-size: 12px; color: #ccc; margin-top: 10px; }
-    </style>
-    <script src="https://cloudflare.com"></script>
-    <script src="https://unpkg.com"></script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fortlight</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/style.css">
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  } }
+  </script>
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 </head>
 <body>
-    <div id="crosshair"></div>
-    <div id="ui">
-        <div><strong>HP:</strong> <span id="hp">100</span> | <strong>Bots Alive:</strong> <span id="botCount">5</span></div>
-        <div><strong>Your ID:</strong> <span id="myId">Connecting...</span></div>
-        <div>
-            <input type="text" id="joinId" placeholder="Friend's ID">
-            <button onclick="connectToPeer()">Join Friend</button>
-        </div>
-        <div class="controls">
-            Click screen to lock mouse<br>
-            <strong>WASD:</strong> Move | <strong>Space:</strong> Jump<br>
-            <strong>Left Click:</strong> Shoot | <strong>Q:</strong> Build Wall | <strong>E:</strong> Build Ramp
-        </div>
+  <div id="game"></div>
+
+  <div id="hud" class="hidden">
+    <div id="topLeft" class="panel">
+      <canvas id="minimap" width="190" height="190"></canvas>
+      <div id="matchInfo">
+        <div id="stormText">Storm forming</div>
+        <div><b id="aliveCount">0</b> ALIVE &nbsp;·&nbsp; <b id="killCount">0</b> ELIMS</div>
+      </div>
+    </div>
+    <div id="compass"><div id="compassStrip"></div><div id="compassNeedle"></div><div id="compassDeg">0°</div></div>
+    <div id="fps"></div>
+    <div id="killfeed"></div>
+
+    <div id="crosshair"><i></i><i></i><i></i><i></i><em></em></div>
+    <div id="hitmarker"></div>
+    <div id="scope" class="hidden"></div>
+    <div id="skyHint" class="hidden"></div>
+    <div id="prompt" class="hidden"></div>
+    <div id="useBar" class="hidden"><div id="useLabel"></div><div class="bar"><div id="useFill"></div></div></div>
+    <div id="toast"></div>
+
+    <div id="bottomLeft" class="panel">
+      <div class="stat"><span class="lbl">SHIELD</span><div class="bar shield"><div id="shieldFill"></div></div><span class="num" id="shieldNum">0</span></div>
+      <div class="stat"><span class="lbl">HEALTH</span><div class="bar health"><div id="healthFill"></div></div><span class="num" id="healthNum">100</span></div>
+      <div id="mats"><span class="woodIcon"></span> WOOD <b id="matsNum">0</b></div>
     </div>
 
-    <script>
-        // --- 1. SCENE & RENDERER SETUP ---
-        const scene = new THREE.Scene();
-        scene.background = new THREE.Color(0x87CEEB);
-        scene.fog = new THREE.Fog(0x87CEEB, 20, 150);
+    <div id="bottomRight">
+      <div id="ammoBox" class="panel hidden"><div id="ammoName"></div><span id="magNum">0</span><span class="sep">/</span><span id="reserveNum">0</span></div>
+      <div id="hotbar"></div>
+      <div id="ammoList"></div>
+    </div>
 
-        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
-        const renderer = new THREE.WebGLRenderer({ antialias: true });
-        renderer.setSize(window.innerWidth, window.innerHeight);
-        document.body.appendChild(renderer.domElement);
+    <div id="buildBar" class="panel hidden">
+      <div id="b_wall"><kbd>Q</kbd> Wall</div><div id="b_floor"><kbd>C</kbd> Floor</div><div id="b_ramp"><kbd>V</kbd> Ramp</div>
+      <span class="hint">Click to place · hold to keep placing</span>
+    </div>
 
-        // Lighting
-        const light = new THREE.DirectionalLight(0xffffff, 1);
-        light.position.set(50, 100, 50);
-        scene.add(light);
-        scene.add(new THREE.AmbientLight(0x404040));
+    <div id="stormOverlay"></div>
+    <div id="damageOverlay"></div>
+    <div id="dmgNums"></div>
+  </div>
 
-        // Ground
-        const ground = new THREE.Mesh(
-            new THREE.PlaneGeometry(300, 300),
-            new THREE.MeshLambertMaterial({ color: 0x3b7a57 })
-        );
-        ground.rotation.x = -Math.PI / 2;
-        scene.add(ground);
+  <div id="fullmap" class="hidden"><canvas id="fullmapCanvas" width="720" height="720"></canvas><div class="hint"><kbd>M</kbd> close map</div></div>
 
-        // --- 2. PLAYER & CONTROLS ---
-        const player = new THREE.Mesh(
-            new THREE.BoxGeometry(1, 2, 1),
-            new THREE.MeshLambertMaterial({ color: 0x007bff })
-        );
-        player.position.y = 1;
-        scene.add(player);
+  <div id="menu">
+    <div class="menuInner">
+      <h1>FORT<span>LIGHT</span></h1>
+      <div class="tag">Drop · Loot · Build · Survive the storm</div>
+      <div id="loading"><div class="bar"><div id="loadFill"></div></div><div id="loadText">Loading…</div></div>
+      <div id="menuMain" class="hidden">
+        <button id="playBtn">PLAY</button>
+        <div class="cols">
+          <div class="card">
+            <h3>Duo with a friend</h3>
+            <div class="row">Your ID: <code id="myId">connecting…</code> <button id="copyId" class="small">Copy</button></div>
+            <div class="row"><input id="joinId" placeholder="Friend's ID"><button id="joinBtn" class="small">Join</button></div>
+            <div id="peerStatus" class="muted">Share your ID, or paste a friend's ID and join. The host presses Play.</div>
+          </div>
+          <div class="card">
+            <h3>Settings</h3>
+            <div class="row">Graphics
+              <select id="quality"><option value="low">Low (fastest)</option><option value="medium">Medium</option><option value="high">High</option></select>
+            </div>
+            <div class="row">Mouse sensitivity <input id="sens" type="range" min="0.3" max="2.5" step="0.1"></div>
+            <div class="muted">Changing graphics reloads the page.</div>
+          </div>
+          <div class="card controls">
+            <h3>Controls</h3>
+            <div><kbd>WASD</kbd> move · <kbd>Shift</kbd> sprint · <kbd>Space</kbd> jump / glider</div>
+            <div><kbd>LMB</kbd> fire / use · <kbd>RMB</kbd> aim · <kbd>R</kbd> reload</div>
+            <div><kbd>1</kbd>–<kbd>6</kbd> / wheel switch slot · <kbd>E</kbd> open / pick up</div>
+            <div><kbd>Q</kbd> wall · <kbd>C</kbd> floor · <kbd>V</kbd> ramp · <kbd>M</kbd> map</div>
+            <div>Pickaxe (slot 1) on trees gives wood.</div>
+          </div>
+        </div>
+      </div>
+      <div class="credits">Character &amp; animations: three.js example soldier (Mixamo). Rocks &amp; textures: Poly Haven (CC0).</div>
+    </div>
+  </div>
 
-        let hp = 100;
-        let velocityY = 0;
-        let canJump = true;
-        let yaw = 0, pitch = 0;
-        const keys = {};
-        const colliders = []; // Walls & Ramps
+  <div id="pause" class="hidden"><div>PAUSED<small>Click to resume</small></div></div>
 
-        document.addEventListener('keydown', e => {
-            keys[e.code] = true;
-            if (e.code === 'KeyQ') buildStructure('wall');
-            if (e.code === 'KeyE') buildStructure('ramp');
-        });
-        document.addEventListener('keyup', e => keys[e.code] = false);
+  <div id="endScreen" class="hidden">
+    <div class="menuInner">
+      <h2 id="endTitle"></h2>
+      <div id="endStats"></div>
+      <button id="againBtn">PLAY AGAIN</button>
+      <button id="menuBtn" class="ghost">MAIN MENU</button>
+    </div>
+  </div>
 
-        renderer.domElement.addEventListener('click', () => {
-            if (document.pointerLockElement !== renderer.domElement) {
-                renderer.domElement.requestPointerLock();
-            } else {
-                shoot();
-            }
-        });
-
-        document.addEventListener('mousemove', e => {
-            if (document.pointerLockElement === renderer.domElement) {
-                yaw -= e.movementX * 0.002;
-                pitch = Math.max(-0.5, Math.min(0.8, pitch - e.movementY * 0.002));
-            }
-        });
-
-        // --- 3. GRID-BASED BUILDING SYSTEM ---
-        const GRID_SIZE = 4;
-        function buildStructure(type, customPos = null, customRot = null, broadcast = true) {
-            const forward = new THREE.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw));
-            const targetPos = customPos || player.position.clone().add(forward.multiplyScalar(4));
-            
-            // Snap to grid
-            const snapX = Math.round(targetPos.x / GRID_SIZE) * GRID_SIZE;
-            const snapY = Math.max(2, Math.round(targetPos.y / GRID_SIZE) * GRID_SIZE);
-            const snapZ = Math.round(targetPos.z / GRID_SIZE) * GRID_SIZE;
-            const rotY = customRot !== null ? customRot : Math.round(yaw / (Math.PI / 2)) * (Math.PI / 2);
-
-            let mesh;
-            if (type === 'wall') {
-                mesh = new THREE.Mesh(
-                    new THREE.BoxGeometry(GRID_SIZE, GRID_SIZE, 0.3),
-                    new THREE.MeshLambertMaterial({ color: 0xd2b48c })
-                );
-            } else {
-                mesh = new THREE.Mesh(
-                    new THREE.BoxGeometry(GRID_SIZE, 0.3, GRID_SIZE * 1.4),
-                    new THREE.MeshLambertMaterial({ color: 0xc19a6b })
-                );
-                mesh.rotation.x = Math.PI / 4;
-            }
-
-            mesh.position.set(snapX, snapY, snapZ);
-            mesh.rotation.y = rotY;
-            scene.add(mesh);
-            colliders.push(mesh);
-
-            if (broadcast && conn && conn.open) {
-                conn.send({ type: 'build', structType: type, pos: { x: snapX, y: snapY, z: snapZ }, rot: rotY });
-            }
-        }
-
-        // --- 4. SHOOTING & PROJECTILES ---
-        const bullets = [];
-        function shoot(origin = null, dir = null, isEnemy = false) {
-            const bullet = new THREE.Mesh(
-                new THREE.SphereGeometry(0.15),
-                new THREE.MeshBasicMaterial({ color: isEnemy ? 0xff0000 : 0xffff00 })
-            );
-            
-            if (origin && dir) {
-                bullet.position.copy(origin);
-                bullet.userData = { vel: dir.clone().multiplyScalar(1.5), isEnemy };
-            } else {
-                bullet.position.copy(player.position).add(new THREE.Vector3(0, 0.5, 0));
-                const shootDir = new THREE.Vector3(-Math.sin(yaw), pitch, -Math.cos(yaw)).normalize();
-                bullet.userData = { vel: shootDir.multiplyScalar(1.5), isEnemy: false };
-                if (conn && conn.open) {
-                    conn.send({ type: 'shoot', pos: bullet.position, dir: bullet.userData.vel });
-                }
-            }
-            scene.add(bullet);
-            bullets.push(bullet);
-        }
-
-        // --- 5. AI BOTS ---
-        const bots = [];
-        for (let i = 0; i < 5; i++) {
-            const bot = new THREE.Mesh(
-                new THREE.BoxGeometry(1, 2, 1),
-                new THREE.MeshLambertMaterial({ color: 0xdc3545 })
-            );
-            bot.position.set((Math.random() - 0.5) * 80, 1, (Math.random() - 0.5) * 80);
-            bot.userData = { hp: 100, timer: Math.random() * 100, dir: new THREE.Vector3() };
-            scene.add(bot);
-            bots.push(bot);
-        }
-
-        // --- 6. PEER-TO-PEER MULTIPLAYER (PEERJS) ---
-        const peer = new Peer();
-        let conn = null;
-        const remotePlayer = new THREE.Mesh(
-            new THREE.BoxGeometry(1, 2, 1),
-            new THREE.MeshLambertMaterial({ color: 0x28a745 })
-        );
-        remotePlayer.visible = false;
-        scene.add(remotePlayer);
-
-        peer.on('open', id => document.getElementById('myId').innerText = id);
-        peer.on('connection', connection => {
-            conn = connection;
-            setupConnection();
-        });
-
-        function connectToPeer() {
-            const friendId = document.getElementById('joinId').value;
-            if (!friendId) return;
-            conn = peer.connect(friendId);
-            setupConnection();
-        }
-
-        function setupConnection() {
-            remotePlayer.visible = true;
-            conn.on('data', data => {
-                if (data.type === 'move') {
-                    remotePlayer.position.set(data.x, data.y, data.z);
-                    remotePlayer.rotation.y = data.yaw;
-                } else if (data.type === 'build') {
-                    buildStructure(data.structType, new THREE.Vector3(data.pos.x, data.pos.y, data.pos.z), data.rot, false);
-                } else if (data.type === 'shoot') {
-                    shoot(new THREE.Vector3(data.pos.x, data.pos.y, data.pos.z), new THREE.Vector3(data.dir.x, data.dir.y, data.dir.z), true);
-                }
-            });
-        }
-
-        // --- 7. GAME LOOP ---
-        function animate() {
-            requestAnimationFrame(animate);
-
-            // Player Movement
-            const speed = 0.25;
-            const forward = new THREE.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw));
-            const right = new THREE.Vector3(Math.cos(yaw), 0, -Math.sin(yaw));
-
-            if (keys['KeyW']) player.position.addScaledVector(forward, speed);
-            if (keys['KeyS']) player.position.addScaledVector(forward, -speed);
-            if (keys['KeyA']) player.position.addScaledVector(right, -speed);
-            if (keys['KeyD']) player.position.addScaledVector(right, speed);
-
-            if (keys['Space'] && canJump) {
-                velocityY = 0.35;
-                canJump = false;
-            }
-
-            velocityY -= 0.015; // Gravity
-            player.position.y += velocityY;
-            if (player.position.y <= 1) {
-                player.position.y = 1;
-                velocityY = 0;
-                canJump = true;
-            }
-
-            player.rotation.y = yaw;
-
-            // Third-person camera follow
-            const camOffset = new THREE.Vector3(Math.sin(yaw) * 6, 3.5 - pitch * 4, Math.cos(yaw) * 6);
-            camera.position.copy(player.position).add(camOffset);
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
