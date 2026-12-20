@@ -52,7 +52,7 @@ function setupPost() {
       ao.render = (...args) => {
         scene.traverseVisible(o => {
           const m = o.material;
-          if (o.isSprite || (m && !Array.isArray(m) && (m.transparent || m.alphaTest > 0))) hidden.push(o);
+          if (o.isSprite || o.userData.noAO || (m && !Array.isArray(m) && (m.transparent || m.alphaTest > 0))) hidden.push(o);
         });
         for (const o of hidden) o.visible = false;
         try { aoRender(...args); } finally { for (const o of hidden) o.visible = true; hidden.length = 0; }

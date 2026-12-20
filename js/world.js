@@ -49,7 +49,7 @@ function analyticHeight(x, z) {
   return h;
 }
 
-let SEG = 0, CW = 1, HEIGHTS = null;
+let SEG = 0, CW = 1, HEIGHTS = null, GRASSW = null;
 export function terrainHeight(x, z) {
   const fx = (x + WORLD.half) / CW, fz = (z + WORLD.half) / CW;
   const i = Math.floor(fx), j = Math.floor(fz);
@@ -121,6 +121,7 @@ function buildTerrain(scene, q) {
     let grass = Math.max(0, 1 - rock - sand);
     splat[k * 3] = grass; splat[k * 3 + 1] = rock; splat[k * 3 + 2] = sand;
   }
+  GRASSW = new Float32Array(W * W); for (let k = 0; k < W * W; k++) GRASSW[k] = splat[k * 3];
   geo.setAttribute('splat', new THREE.BufferAttribute(splat, 3));
 
   const T = G.tex;
@@ -152,7 +153,7 @@ function buildTerrain(scene, q) {
       sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nvSplat = splat; vTUv = position.xz;');
     sh.fragmentShader = 'uniform sampler2D tG;\nuniform sampler2D tR;\nuniform sampler2D tS;\nvarying vec3 vSplat;\nvarying vec2 vTUv;\n' +
       sh.fragmentShader.replace('#include <map_fragment>', `
-        vec3 cg = mix(texture2D(tG, vTUv * 0.12).rgb, texture2D(tG, vTUv * 0.023).rgb, 0.5) * vec3(0.95, 1.05, 0.85);
+        vec3 cg = ${grassGreen('mix(texture2D(tG, vTUv * 0.12).rgb, texture2D(tG, vTUv * 0.023).rgb, 0.5)')};
         vec3 cr = mix(texture2D(tR, vTUv * 0.07).rgb, texture2D(tR, vTUv * 0.016).rgb, 0.4);
         vec3 cs = texture2D(tS, vTUv * 0.09).rgb;
         diffuseColor.rgb *= cg * vSplat.x + cr * vSplat.y + cs * vSplat.z;`);
@@ -387,9 +388,6 @@ export function setTreeAlive(t, alive) {
 }
 
 // Grass cards that follow the player (medium/high only).
-let grassMesh = null, grassCenter = new V3(1e9, 0, 1e9);
-const GRASS_R = 40, GRASS_FADE = [14, 30], GRASS_STEP = 8; // fade ends well inside the patch, even after moving GRASS_STEP
-
 // Lambert lights the back of a double-sided card from below, which turns leaf/grass cards black when seen
 // from behind. Cards should light the same from both sides.
 export function noBackfaceFlip(mat) {
@@ -406,52 +404,156 @@ export function noBackfaceFlip(mat) {
   return mat;
 }
 
-function buildGrass(scene, q) {
-  if (!q.grass) return;
-  const c = document.createElement('canvas'); c.width = 128; c.height = 128;
-  const g = c.getContext('2d'); const R = rng(11);
-  for (let i = 0; i < 90; i++) {
-    const x = 4 + R() * 120, h = 40 + R() * 84, bend = (R() - 0.5) * 22;
-    g.strokeStyle = `hsl(${78 + R() * 26},${32 + R() * 16}%,${30 + R() * 16}%)`; g.lineWidth = 1.5 + R() * 1.5;
-    g.beginPath(); g.moveTo(x, 128); g.quadraticCurveTo(x + bend * 0.3, 128 - h * 0.6, x + bend, 128 - h); g.stroke();
+// ---------------------------------------------------------------- grass
+// GPU grass in the style of modern open-world games: every blade is real geometry placed by the vertex
+// shader on a world-anchored grid that follows the camera (blades never move or pop as you walk). Two
+// levels of detail: dense thin blades near the camera, then sparser, wider, camera-facing blades out to
+// 50-150 m. Blades take their colour from the ground texture underneath, so the far field fades into the
+// terrain with no visible edge. Height and grass coverage are read from a baked copy of the terrain.
+// pull the scanned ground colour toward a healthy green; used by both the terrain and the blades
+const GRASS_TINT = 'vec3(0.86, 1.04, 0.70)';
+const grassGreen = (c) => `mix(${c} * ${GRASS_TINT}, vec3(0.13, 0.23, 0.05), 0.5)`;
+const GRASS_LOD = { // near: [spacing m, radius m, segments]   far: [spacing m, radius m]
+  Low:    { near: [0.34, 14, 2], far: [1.0, 45] },
+  Medium: { near: [0.24, 22, 3], far: [0.75, 75] },
+  High:   { near: [0.18, 28, 4], far: [0.6, 105] },
+  Ultra:  { near: [0.15, 34, 4], far: [0.5, 150] },
+};
+const grassMats = [];
+function bladeGeometry(segs, count) {
+  const pos = [], idx = [];
+  for (let k = 0; k < segs; k++) { const t = k / segs, w = Math.pow(1 - t, 0.7); pos.push(-0.5 * w, t, 0, 0.5 * w, t, 0); }
+  pos.push(0, 1, 0);
+  for (let k = 0; k < segs - 1; k++) { const a = k * 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+  const a = (segs - 1) * 2; idx.push(a, a + 1, segs * 2);
+  const geo = new THREE.InstancedBufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(pos.map((_, i) => (i % 3 === 2 ? 1 : 0)), 3));
+  geo.setIndex(idx);
+  geo.instanceCount = count;
+  geo.boundingSphere = new THREE.Sphere(new V3(), 1e5);
+  return geo;
+}
+function grassMaskTexture() {
+  // 0 under buildings and crates, so blades never poke through floors
+  const R = 1024, d = new Uint8Array(R * R).fill(255), k = R / WORLD.size;
+  for (const c of G.colliders) {
+    if (c.kind !== 'building' && c.kind !== 'crate') continue;
+    const x0 = Math.max(0, Math.floor((c.minX - 0.5 + WORLD.half) * k)), x1 = Math.min(R - 1, Math.ceil((c.maxX + 0.5 + WORLD.half) * k));
+    const z0 = Math.max(0, Math.floor((c.minZ - 0.5 + WORLD.half) * k)), z1 = Math.min(R - 1, Math.ceil((c.maxZ + 0.5 + WORLD.half) * k));
+    for (let z = z0; z <= z1; z++) d.fill(0, z * R + x0, z * R + x1 + 1);
   }
-  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
-  // small tufts: ~0.55 m wide, ~0.3 m tall
-  const p1 = new THREE.PlaneGeometry(0.55, 0.32); p1.translate(0, 0.16, 0);
-  const p2 = p1.clone().rotateY(Math.PI / 2);
-  const geo = mergeGeometries([p1, p2]);
-  const n = geo.attributes.normal; for (let i = 0; i < n.count; i++) n.setXYZ(i, 0, 1, 0);
-  const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.45, side: THREE.DoubleSide, color: 0xc4d29a });
+  const t = new THREE.DataTexture(d, R, R, THREE.RedFormat, THREE.UnsignedByteType);
+  t.minFilter = t.magFilter = THREE.NearestFilter; t.needsUpdate = true;
+  return t;
+}
+function terrainDataTexture() {
+  const W = SEG + 1, d = new Float32Array(W * W * 2);
+  for (let k = 0; k < W * W; k++) { d[k * 2] = HEIGHTS[k]; d[k * 2 + 1] = GRASSW[k]; }
+  const t = new THREE.DataTexture(d, W, W, THREE.RGFormat, THREE.FloatType);
+  t.minFilter = t.magFilter = THREE.NearestFilter; t.needsUpdate = true;
+  return t;
+}
+const GRASS_VERT_HEAD = /* glsl */`
+uniform sampler2D gH; uniform sampler2D gMask; uniform sampler2D gTex;
+uniform float gRes, gCell, gSide, gSpacing, gTime, gFar;
+uniform vec2 gSize; uniform vec4 gFade;
+varying vec3 vGCol;
+float gHash(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * .1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+vec2 gHash2(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * vec3(.1031, .1030, .0973)); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.xx + p3.yz) * p3.zy); }
+vec2 gTerrain(vec2 xz) { // same triangle interpolation as terrainHeight() in JS
+  vec2 f = (xz + ${WORLD.half.toFixed(1)}) / gCell; vec2 c = floor(f); vec2 uv = f - c;
+  if (c.x < 0.0 || c.y < 0.0 || c.x > gRes - 2.0 || c.y > gRes - 2.0) return vec2(-20.0, 0.0);
+  ivec2 i = ivec2(c);
+  vec2 a = texelFetch(gH, i, 0).rg, b = texelFetch(gH, i + ivec2(1, 0), 0).rg;
+  vec2 e = texelFetch(gH, i + ivec2(0, 1), 0).rg, d = texelFetch(gH, i + ivec2(1, 1), 0).rg;
+  if (uv.x + uv.y <= 1.0) return a + (b - a) * uv.x + (e - a) * uv.y;
+  return d + (e - d) * (1.0 - uv.x) + (b - d) * (1.0 - uv.y);
+}
+`;
+const GRASS_VERT_MAIN = /* glsl */`
+  vec3 gPos = vec3(0.0, -2000.0, 0.0); // culled blades collapse to a point and draw nothing
+  vec3 gN = vec3(0.0, 1.0, 0.0);
+  vGCol = vec3(0.0);
+  {
+    float id = float(gl_InstanceID);
+    vec2 cell = floor(cameraPosition.xz / gSpacing) + vec2(mod(id, gSide), floor(id / gSide)) - floor(gSide * 0.5);
+    vec2 root = (cell + gHash2(cell + 0.17)) * gSpacing;
+    float r1 = gHash(cell * 1.37 + 5.1);
+    vec3 toCam3 = cameraPosition - vec3(root.x, cameraPosition.y, root.y);
+    float dist = length(cameraPosition.xz - root);
+    float dens = smoothstep(gFade.x, gFade.y, dist) * (1.0 - smoothstep(gFade.z, gFade.w, dist));
+    if (r1 < dens) {
+      vec2 ter = gTerrain(root);
+      float camH = cameraPosition.y - ter.x;
+      float mask = texelFetch(gMask, ivec2(clamp((root + ${WORLD.half.toFixed(1)}) * ${(1024 / WORLD.size).toFixed(4)}, 0.0, 1023.0)), 0).r;
+      float cover = smoothstep(0.4, 0.8, ter.y) * mask * (1.0 - smoothstep(60.0, 110.0, camH));
+      vec4 clip = projectionMatrix * viewMatrix * vec4(root.x, ter.x + 0.3, root.y, 1.0);
+      bool inView = clip.w > -1.5 && abs(clip.x) < clip.w * 1.15 + 1.5 && abs(clip.y) < clip.w * 1.15 + 1.5;
+      if (inView && ter.x > 1.2 && gHash(cell * 2.71 + 1.3) < cover) {
+        float r3 = gHash(cell * 0.73 + 9.2), r4 = gHash(cell * 3.1 + 2.2);
+        float clump = gHash(floor(root / 2.7));
+        float yaw = r3 * 6.2832;
+        vec2 face = vec2(cos(yaw), sin(yaw));
+        vec2 toCam = normalize(cameraPosition.xz - root + 1e-4);
+        face = normalize(mix(face, toCam * sign(dot(face, toCam) + 1e-3), gFar * 0.9)); // far blades face the camera
+        vec2 right = vec2(-face.y, face.x);
+        float edge = smoothstep(gFade.z, gFade.w, dist);
+        float hgt = gSize.y * (0.55 + 0.7 * r4) * (0.75 + 0.5 * clump) * (1.0 - 0.75 * edge) * mix(0.5, 1.0, cover);
+        float wid = gSize.x * (0.7 + 0.6 * r3) * (1.0 + 0.6 * smoothstep(gFade.y, gFade.w, dist) * gFar);
+        float t = position.y, bend = t * t;
+        vec2 wdir = vec2(0.87, 0.49);
+        float gust = 0.5 + 0.5 * sin(dot(root, wdir) * 0.16 - gTime * 1.4 + sin(dot(root, vec2(-0.3, 0.9)) * 0.07) * 2.0);
+        float sway = 0.12 + 0.5 * gust * gust + 0.06 * sin(gTime * 3.3 + r3 * 40.0);
+        vec2 off = (face * (r4 - 0.35) * 0.55 + wdir * sway) * hgt * bend;
+        float y = t * hgt * (1.0 - 0.3 * bend * min(1.0, length(off) / max(hgt, 1e-3)));
+        gPos = vec3(root.x, ter.x - 0.03, root.y) + vec3(right.x, 0.0, right.y) * position.x * wid + vec3(off.x, y, off.y);
+        vec3 f3 = vec3(face.x, 0.0, face.y), r3v = vec3(right.x, 0.0, right.y);
+        gN = normalize(mix(normalize(f3 + r3v * position.x * 1.6), vec3(0.0, 1.0, 0.0), 0.55 + 0.35 * gFar));
+        // colour from the ground texture under the blade (same blend as the terrain shader)
+        vec3 ground = ${grassGreen('mix(textureLod(gTex, root * 0.12, 4.0).rgb, textureLod(gTex, root * 0.023, 2.0).rgb, 0.5)')};
+        ground = mix(ground, ground * vec3(1.15, 1.0, 0.6), clump * 0.35);
+        vec3 base = ground * mix(0.5, 0.85, gFar), tip = ground * vec3(1.2, 1.35, 1.0);
+        vGCol = mix(base, tip, smoothstep(0.0, 1.0, t)) * (0.88 + 0.24 * r3);
+      }
+    }
+  }
+`;
+function grassLayer(scene, q, lod, far, data) {
+  const [spacing, radius] = far ? lod.far : lod.near;
+  const side = Math.ceil((2 * radius) / spacing) + 1;
+  const geo = bladeGeometry(far ? 1 : lod.near[2], side * side);
+  const nearR = lod.near[1];
+  const fade = far ? new THREE.Vector4(nearR * 0.55, nearR * 0.95, radius * 0.55, radius) : new THREE.Vector4(-2, -1, nearR * 0.6, nearR);
+  const u = {
+    gH: { value: data.h }, gMask: { value: data.mask }, gTex: { value: ensureTex(G.tex.grass, '#5d7a3a') },
+    gRes: { value: SEG + 1 }, gCell: { value: CW }, gSide: { value: side }, gSpacing: { value: spacing },
+    gTime: { value: 0 }, gFar: { value: far ? 1 : 0 },
+    gSize: { value: new THREE.Vector2(far ? 0.13 : 0.05, 0.48) }, gFade: { value: fade },
+  };
+  const mat = new THREE.MeshLambertMaterial({ side: THREE.DoubleSide });
   mat.onBeforeCompile = (sh) => {
-    // shrink each tuft to nothing with distance from the camera, so the patch has no visible edge
-    sh.vertexShader = sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
-      #ifdef USE_INSTANCING
-        vec3 gp = (modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
-        transformed *= 1.0 - smoothstep(${GRASS_FADE[0].toFixed(1)}, ${GRASS_FADE[1].toFixed(1)}, distance(gp.xz, cameraPosition.xz));
-      #endif`);
+    Object.assign(sh.uniforms, u);
+    sh.vertexShader = GRASS_VERT_HEAD + sh.vertexShader
+      .replace('#include <beginnormal_vertex>', GRASS_VERT_MAIN + '\nvec3 objectNormal = gN;')
+      .replace('#include <begin_vertex>', 'vec3 transformed = gPos;');
+    sh.fragmentShader = 'varying vec3 vGCol;\n' + sh.fragmentShader.replace('#include <color_fragment>', 'diffuseColor.rgb *= vGCol;');
   };
   noBackfaceFlip(mat);
-  grassMesh = new THREE.InstancedMesh(geo, mat, q.grass);
-  grassMesh.frustumCulled = false;
-  scene.add(grassMesh);
+  mat.customProgramCacheKey = () => 'grass-gpu';
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false; mesh.receiveShadow = !!q.shadows; mesh.userData.noAO = true;
+  mesh.onBeforeRender = () => { u.gTime.value = performance.now() / 1000; };
+  scene.add(mesh);
+  grassMats.push(mat);
 }
-export function updateGrass(px, pz) {
-  if (!grassMesh) return;
-  if (Math.hypot(px - grassCenter.x, pz - grassCenter.z) < GRASS_STEP) return;
-  grassCenter.set(px, 0, pz);
-  const n = grassMesh.count, R = rng((Math.floor(px) * 73856093) ^ (Math.floor(pz) * 19349663));
-  const m = new THREE.Matrix4(), qt = new THREE.Quaternion(), up = new V3(0, 1, 0);
-  let k = 0;
-  for (let i = 0; i < n * 3 && k < n; i++) {
-    const a = R() * Math.PI * 2, d = Math.sqrt(R()) * GRASS_R;
-    const x = px + Math.cos(a) * d, z = pz + Math.sin(a) * d, h = terrainHeight(x, z);
-    if (h < 1.5 || h > 50 || terrainSlopeY(x, z) < 0.85) continue;
-    qt.setFromAxisAngle(up, R() * 3.14); const s = 0.6 + R() * 0.5;
-    m.compose(new V3(x, h - 0.03, z), qt, new V3(s, s * (0.8 + R() * 0.5), s)); grassMesh.setMatrixAt(k++, m);
-  }
-  m.makeScale(0, 0, 0); for (; k < n; k++) grassMesh.setMatrixAt(k, m);
-  grassMesh.instanceMatrix.needsUpdate = true;
+function buildGrass(scene, q) {
+  const lod = GRASS_LOD[q.label] || GRASS_LOD.Medium;
+  const data = { h: terrainDataTexture(), mask: grassMaskTexture() };
+  grassLayer(scene, q, lod, false, data);
+  grassLayer(scene, q, lod, true, data);
 }
+export function updateGrass() { /* blades follow the camera on the GPU */ }
 
 // ---------------------------------------------------------------- rocks
 function buildRocks(scene, q, rockGltf) {
@@ -748,9 +850,9 @@ export function buildWorld(scene, q, rockGltf) {
   buildSky(scene, q);
   buildWater(scene);
   buildTrees(scene, q);
-  buildGrass(scene, q);
   buildRocks(scene, q, rockGltf);
   buildBuildings(scene, q);
+  buildGrass(scene, q);
   buildChests(scene);
   buildMapImage();
 }
