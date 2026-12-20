@@ -762,7 +762,7 @@ function updateStorm(dt) {
     S.tick -= 1;
     const P = G.player;
     if (P.alive && !P.skydive && !P.onBarge && outside(P.pos)) damagePlayer(dps, 'storm');
-    if (!isGuest()) for (const b of G.bots) if (b.alive && outside(b.pos)) damageBot(b, dps, 'storm');
+    if (!isGuest()) for (const b of G.bots) if (b.alive && !b.drop && outside(b.pos)) damageBot(b, dps, 'storm');
   }
 }
 export const outside = (p) => G.storm && Math.hypot(p.x - G.storm.cur.x, p.z - G.storm.cur.z) > G.storm.cur.r;
@@ -782,8 +782,12 @@ function spawnBots(seed) {
       else { x = (R() * 2 - 1) * 320; z = (R() * 2 - 1) * 320; }
     } while ((terrainHeight(x, z) < 1.5 || insideBuilding(x, z)) && tries++ < 50);
     const key = WEAPON_POOL[Math.floor(R() * WEAPON_POOL.length)];
+    // ride the Skybarge and jump off at the point of its route closest to the landing spot
+    const B = G.barge, L = B.a.distanceTo(B.b);
+    const along = clamp(((x - B.a.x) * B.dir.x + (z - B.a.z) * B.dir.z) / L, 0.06, 0.9);
+    const drop = { phase: 1, jumpT: B.t0 + along * B.dur + 1.5 + R() * 2.5, land: new V3(x, 0, z) };
     const b = {
-      isBot: true, id: i, name: BOT_NAMES[i % BOT_NAMES.length], pos: new V3(x, terrainHeight(x, z), z), vel: new V3(), yaw: R() * 6.28, aimPitch: 0,
+      isBot: true, id: i, name: BOT_NAMES[i % BOT_NAMES.length], pos: B.mesh.position.clone(), drop, vel: new V3(), yaw: R() * 6.28, aimPitch: 0,
       hp: 100, shield: R() < 0.4 ? 50 : 0, alive: true, weapon: weaponItem(key, rollRarity(R)),
       target: null, goal: null, think: R(), nextShot: 0, strafe: 1, lastSeen: -10, canSee: false, onGround: true, deathT: 0, lastBuild: -10, lastHurt: -10,
       stuck: 0, anim: 'Idle', netPos: null,
@@ -801,7 +805,7 @@ function botCandidates(b) {
   const P = G.player;
   if (P.alive && !P.onBarge && !(P.skydive && P.pos.y - terrainHeight(P.pos.x, P.pos.z) > 25)) list.push(P);
   if (Net.connected && G.remote && G.remote.alive && !G.remote.skydive && !G.remote.onBarge) list.push(G.remote);
-  for (const o of G.bots) if (o !== b && o.alive) list.push(o);
+  for (const o of G.bots) if (o !== b && o.alive && !o.drop) list.push(o);
   return list;
 }
 function canSee(b, t) {
@@ -892,6 +896,7 @@ function updateBot(b, dt, frame) {
     if (b.deathT > 4) b.model.root.visible = false;
     return;
   }
+  if (b.drop || (isGuest() && b.netDrop)) { updateBotDrop(b, dt, visible); return; }
   if (isGuest()) {
     if (b.netPos) b.pos.lerp(b.netPos, Math.min(1, dt * 12));
   } else {
@@ -933,17 +938,61 @@ function updateBot(b, dt, frame) {
   b.model.update(animate && camD >= 60 ? dt * 3 : dt, b.pos, b.yaw, b.aimPitch, animate);
 }
 
+function updateBotDrop(b, dt, visible) {
+  const d = b.drop;
+  if (isGuest()) { // the host simulates the drop; follow it
+    if (b.netPos) b.pos.lerp(b.netPos, Math.min(1, dt * 12));
+    const ph = b.netDrop;
+    b.model.root.visible = visible && (ph === 2 || ph === 3);
+    b.model.play('Idle');
+    b.model.tilt.rotation.x = ph === 3 ? -0.3 : -1.25;
+    b.model.update(dt, b.pos, b.yaw, 0, visible);
+    if (ph === 0) b.drop = null; // landed on the host (undefined = no update yet)
+    return;
+  }
+  if (d.phase === 1) { // aboard
+    b.pos.copy(G.barge.mesh.position).add(new V3(0, -1, 0));
+    b.model.root.visible = false;
+    if (G.time >= d.jumpT || !G.barge.active) {
+      d.phase = 2; b.pos.y -= 3.5;
+      b.vel.copy(G.barge.dir).multiplyScalar(G.barge.speed * 0.35); b.vel.y = -4;
+    }
+    return;
+  }
+  // freefall, then glider: steer toward the landing spot
+  const groundH = terrainHeight(b.pos.x, b.pos.z);
+  if (d.phase === 2 && b.pos.y - groundH < 50 + (b.id % 5) * 4) d.phase = 3;
+  const to = new V3(d.land.x - b.pos.x, 0, d.land.z - b.pos.z), dist = to.length();
+  const hs = d.phase === 3 ? 13 : 9;
+  const want = dist > 2 ? to.multiplyScalar(Math.min(hs, dist) / dist) : to.set(0, 0, 0);
+  b.vel.x = lerp(b.vel.x, want.x, Math.min(1, dt * 2));
+  b.vel.z = lerp(b.vel.z, want.z, Math.min(1, dt * 2));
+  b.vel.y = d.phase === 3 ? lerp(b.vel.y, -6, Math.min(1, dt * 3)) : Math.max(b.vel.y - 25 * dt, -42);
+  if (Math.hypot(b.vel.x, b.vel.z) > 0.5) b.yaw = Math.atan2(-b.vel.x, -b.vel.z);
+  b.pos.addScaledVector(b.vel, dt);
+  const g = groundHeight(b.pos.x, b.pos.z, b.pos.y + 1);
+  if (b.pos.y <= g || b.pos.y < WORLD.water - 1.2) { // landed
+    b.pos.y = Math.max(g, WORLD.water - 1.2); b.vel.set(0, 0, 0); b.onGround = true; b.drop = null;
+    b.model.tilt.rotation.x = 0; b.nextShot = G.time + 1.5;
+    return;
+  }
+  b.model.root.visible = visible;
+  b.model.play('Idle');
+  b.model.tilt.rotation.x = lerp(b.model.tilt.rotation.x, d.phase === 3 ? -0.3 : -1.25, Math.min(1, dt * 5));
+  b.model.update(dt, b.pos, b.yaw, 0, visible);
+}
+
 function applyBotState(b, s) {
-  // [id, x, y, z, yaw, anim, alive, pitch, weaponKeyIndex]
+  // [id, x, y, z, yaw, anim, alive, pitch, dropPhase (0 landed, 1 aboard, 2 freefall, 3 glider)]
   if (!b.netPos) b.netPos = new V3();
-  b.netPos.set(s[1], s[2], s[3]); b.yaw = s[4]; b.netAnim = s[5]; b.aimPitch = s[7];
+  b.netPos.set(s[1], s[2], s[3]); b.yaw = s[4]; b.netAnim = s[5]; b.aimPitch = s[7]; b.netDrop = s[8] || 0;
   if (b.alive && !s[6]) { b.alive = false; b.deathT = 0; }
 }
 let botSendT = 0;
 function sendBots(dt) {
   if (!(Net.connected && Net.host)) return;
   botSendT += dt; if (botSendT < 0.1) return; botSendT = 0;
-  send({ t: 'bots', b: G.bots.map(b => [b.id, +b.pos.x.toFixed(2), +b.pos.y.toFixed(2), +b.pos.z.toFixed(2), +b.yaw.toFixed(2), ANIMS.indexOf(b.anim), b.alive, +b.aimPitch.toFixed(2)]) });
+  send({ t: 'bots', b: G.bots.map(b => [b.id, +b.pos.x.toFixed(2), +b.pos.y.toFixed(2), +b.pos.z.toFixed(2), +b.yaw.toFixed(2), ANIMS.indexOf(b.anim), b.alive, +b.aimPitch.toFixed(2), b.drop ? b.drop.phase : 0]) });
 }
 
 // shared character physics for bots
