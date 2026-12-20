@@ -239,11 +239,11 @@ function onNet(m) {
       ensureRemote(); const r = G.remote;
       if (m.sk2 && m.sk2 !== r.skin && OUTFITS.some(o => o.key === m.sk2)) { r.skin = m.sk2; const vis = r.model.root.visible; r.model.dispose(G.scene); r.model = new CharacterModel(G.scene, { shadows: G.q.shadows, outfit: outfitIndex(m.sk2) }); r.model.root.visible = vis; }
       r.target.fromArray(m.p); if (!r.alive && m.al) { r.pos.copy(r.target); r.model.revive(); }
-      r.yaw = m.y; r.pitch = m.pi; r.anim = m.a; r.alive = m.al; r.skydive = m.sk; r.onBarge = m.ob;
+      r.yaw = m.y; r.pitch = m.pi; r.anim = m.a; r.upper = m.ub || null; r.alive = m.al; r.skydive = m.sk; r.onBarge = m.ob;
       r.model.setWeapon(m.w, m.r); r.model.root.visible = G.match && G.match.running;
       break;
     }
-    case 'shot': { const a = new V3().fromArray(m.a); for (const e of m.e) tracer(a, new V3().fromArray(e)); sfx('shot', volAt(a) * 0.8, m.k, distTo(a)); break; }
+    case 'shot': { if (G.remote) G.remote.model.fire(m.k === 'pickaxe' ? 'Sword_Slash' : 'Idle_Gun_Shoot', m.k === 'pickaxe' ? 2.3 : 1.8, m.k === 'pickaxe' ? 0 : 0.3); if (m.k === 'pickaxe') break; const a = new V3().fromArray(m.a); for (const e of m.e) tracer(a, new V3().fromArray(e)); sfx('shot', volAt(a) * 0.8, m.k, distTo(a)); break; }
     case 'build': placePiece(m.type, m.cx, m.cz, m.y0, m.dir, null, false, m.m || 'wood'); break;
     case 'pedit': { const p = G.pieces.get(m.k); if (p) editPiece(p, m.e, false); break; }
     case 'sdrop': spawnSupplyDrop(m.x, m.z, m.id, false); break;
@@ -259,7 +259,7 @@ function onNet(m) {
     case 'bots': for (const s of m.b) { const b = G.bots[s[0]]; if (b) applyBotState(b, s); } break;
     case 'bhit': { const b = G.bots[m.i]; if (b && b.alive) damageBot(b, m.d, G.remote, m.h); break; }
     case 'dmg': damagePlayer(m.d, { name: m.by }); break;
-    case 'bshot': { const a = new V3().fromArray(m.a), e = new V3().fromArray(m.e); tracer(a, e, 0xff9a7a); sfx('shot', volAt(a) * 0.7, m.k, distTo(a)); break; }
+    case 'bshot': { const bb = G.bots[m.i]; if (bb) bb.model.fire('Idle_Gun_Shoot', 1.8, 0.3); const a = new V3().fromArray(m.a), e = new V3().fromArray(m.e); tracer(a, e, 0xff9a7a); sfx('shot', volAt(a) * 0.7, m.k, distTo(a)); break; }
     case 'feed': UI.feed(m.s); break;
     case 'kill': G.player.kills++; UI.elimBanner(m.n || 'an opponent', G.player.kills); break;
     case 'win': if (G.match && !G.match.over) endMatch(true); break;
@@ -400,7 +400,7 @@ function resetMatch() {
   for (const b of G.ammoBoxes) { b.opened = false; b.lid.visible = true; b.glow.visible = true; }
   const model = G.player.model;
   Object.assign(G.player, newPlayer(), { model });
-  model.tilt.rotation.set(0, 0, 0); model.revive();
+  model.tilt.rotation.set(0, 0, 0); model.revive(); model.stopEmote();
   if (G.remote) { G.remote.alive = false; }
   G.lastDropPhase = 0; G.shakeT = 0;
 }
@@ -446,6 +446,7 @@ function endMatch(win) {
   const alive = countAlive();
   const place = win ? 1 : alive + 1;
   const P = G.player, st = P.stats;
+  if (win && P.alive) { P.model.playEmote('Wave'); P.emoting = true; }
   setTimeout(() => UI.endScreen({ win, place, kills: P.kills, guest: isGuest(), dmg: Math.round(st.dmg), harvested: st.harvested, built: st.built,
     time: (P.alive ? G.time : P.deathT0 || G.time) - st.start, headshots: st.headshots, killer: P.killer }), win ? 900 : 2600);
 }
@@ -578,6 +579,7 @@ function playerFire() {
   if (G.time < P.nextFire) return;
   if (w.kind === 'melee') {
     P.nextFire = G.time + 1 / w.rate; P.swing = 1;
+    P.model.fire('Sword_Slash', 1.29 * w.rate * 1.1, 0, 2); send({ t: 'shot', a: [0, 0, 0], e: [], k: 'pickaxe' });
     // swing toward what the crosshair is on (the camera sits over the shoulder, so aim from the camera first)
     const origin = P.pos.clone().add(new V3(0, 1.5, 0)), cd = camDir(), camPos = G.camera.position;
     const aim = raycast(camPos.clone().addScaledVector(cd, camPos.distanceTo(origin)), cd, w.range + 1, shootTargets());
@@ -628,6 +630,7 @@ function playerFire() {
   }
   if (shotChar) hitChar(shotChar, shotDmg, shotHead, shotHit);
   puff(muzzle, 0xffd27a, 0.5, 0.05); muzzleFlash(muzzle);
+  P.model.fire('Idle_Gun_Shoot', it.key === 'sniper' || it.key === 'shotgun' ? 1.2 : 1.8, Math.min(0.6, 1 / w.rate + 0.12), 2);
   shake(it.key === 'sniper' ? 0.35 : it.key === 'shotgun' ? 0.3 : 0.06);
   sfx('shot', 1, it.key);
   send({ t: 'shot', a: muzzle.toArray(), e: ends, k: it.key });
@@ -740,7 +743,7 @@ export function damagePlayer(dmg, attacker) {
   P.hp -= dmg;
   UI.damageFlash(attacker === 'storm' ? 0.25 : 0.6);
   sfx('hurt', 0.5);
-  if (attacker !== 'storm') shake(clamp(dmg / 60, 0.08, 0.4));
+  if (attacker !== 'storm') { shake(clamp(dmg / 60, 0.08, 0.4)); P.model.fire(Math.random() < 0.5 ? 'HitRecieve' : 'HitRecieve_2', 1.6, 0, 0); }
   if (attacker && attacker.pos) UI.damageDirection(Math.atan2(attacker.pos.x - P.pos.x, attacker.pos.z - P.pos.z));
   if (P.hp <= 0) {
     P.hp = 0; P.alive = false; P.deathT = 0; P.build = null; P.use = null; P.deathT0 = G.time;
@@ -761,6 +764,7 @@ function damageBot(b, dmg, attacker, head) {
   if (!b.alive) return false;
   if (b.shield > 0) { const s = Math.min(b.shield, dmg); b.shield -= s; dmg -= s; }
   b.hp -= dmg; b.lastHurt = G.time; b.attacker = attacker;
+  if (attacker !== 'storm') b.model.fire(Math.random() < 0.5 ? 'HitRecieve' : 'HitRecieve_2', 1.6, 0, 0);
   if (attacker && attacker !== 'storm' && attacker.pos && (!b.target || Math.random() < 0.5)) { b.target = attacker; b.lastSeen = G.time; }
   if (b.hp <= 0) { killBot(b, attacker); return true; }
   return false;
@@ -1193,7 +1197,7 @@ export const outside = (p) => G.storm && Math.hypot(p.x - G.storm.cur.x, p.z - G
 // ---------------------------------------------------------------- bots
 const BOT_TINTS = [0xffd0b0, 0xb8c8ff, 0xffb0b0, 0xd8b8ff, 0xfff0a0, 0xb0f0ff, 0xe0e0e0, 0xffc8e8];
 const PREF_DIST = { pistol: 16, smg: 12, ar: 28, shotgun: 6, sniper: 70 };
-const ANIMS = ['Idle', 'Walk', 'Run'];
+const ANIMS = ['Idle', 'Walk', 'Run', 'Run_Left', 'Run_Right', 'Run_Back', 'Run_Shoot'];
 
 function spawnBots(seed) {
   const R = rng((seed ^ 0xB075) >>> 0);
@@ -1306,7 +1310,8 @@ function botShoot(b) {
   // bots also hurt each other when they fight
   if (t.isBot && Math.random() < acc) damageBot(t, w.dmg * w.pellets * 0.35 * RARITY[b.weapon.rarity].mult, b, false);
   sfx('shot', volAt(muzzle) * 0.8, b.weapon.key, distTo(muzzle));
-  if (endFirst) send({ t: 'bshot', a: muzzle.toArray(), e: endFirst.toArray(), k: b.weapon.key });
+  if (endFirst) send({ t: 'bshot', i: b.id, a: muzzle.toArray(), e: endFirst.toArray(), k: b.weapon.key });
+  b.model.fire('Idle_Gun_Shoot', 1.8, Math.min(0.35, 1 / w.rate + 0.1));
 }
 
 function updateBot(b, dt, frame) {
@@ -1355,9 +1360,17 @@ function updateBot(b, dt, frame) {
   }
   // animation
   const hs = isGuest() ? (b.netAnim || 0) : Math.hypot(b.vel.x, b.vel.z);
-  const anim = isGuest() ? ANIMS[b.netAnim || 0] : hs < 0.5 ? 'Idle' : b.target ? 'Walk' : 'Run';
+  let anim;
+  if (isGuest()) anim = ANIMS[b.netAnim || 0];
+  else if (hs < 0.5) anim = 'Idle';
+  else {
+    // legs follow the actual movement relative to where the bot faces: strafe, backpedal or run-and-gun
+    const fx = -Math.sin(b.yaw), fz = -Math.cos(b.yaw), along = (b.vel.x * fx + b.vel.z * fz) / hs, side = (b.vel.x * -fz + b.vel.z * fx) / hs;
+    anim = along < -0.5 ? 'Run_Back' : Math.abs(side) > 0.7 ? (side > 0 ? 'Run_Right' : 'Run_Left') : b.target ? 'Run_Shoot' : 'Run';
+  }
   b.anim = anim;
-  b.model.play(anim);
+  b.model.play(anim, hs > 0.5 ? clamp(hs / 4.6, 0.6, 1.3) : 1);
+  b.model.setUpper(b.target ? 'Idle_Gun_Pointing' : 'Idle_Gun');
   const animate = visible && (camD < 60 || frame % 3 === b.id % 3);
   b.model.update(animate && camD >= 60 ? dt * 3 : dt, b.pos, b.yaw, b.aimPitch, animate);
 }
@@ -1579,12 +1592,18 @@ function updatePlayer(dt) {
     else if (hs < 3.5) { anim = 'Walk'; ts = 1.1; }
     else { anim = 'Run'; ts = hs / 6.2; }
   }
-  P.model.play(anim, ts);
+  // emote (T): full-body wave until you move or act
+  if (input.pressed.has('KeyT') && P.onGround && !P.build) { P.model.playEmote('Wave'); P.emoting = true; }
+  if (P.emoting && (hs > 0.4 || input.lmb || P.build || !P.onGround)) { P.model.stopEmote(); P.emoting = false; }
+  if (!P.emoting) P.model.play(anim, ts);
+  // upper body: reload / heal reach, aim or carry the gun, ready the pickaxe
+  const armed = it && it.kind === 'weapon' && WEAPONS[it.key].kind === 'gun' && !P.build;
+  P.model.setUpper(P.skydive ? null : (P.reload || P.use) ? 'Interact' : armed ? (P.aimT > 0.3 || G.time - P.lastShotT < 1.5 ? 'Idle_Gun_Pointing' : 'Idle_Gun')
+    : it && it.key === 'pickaxe' && !P.build && hs < 0.4 ? 'Idle_Sword' : null);
   P.model.tilt.rotation.x = lerp(P.model.tilt.rotation.x, P.skydive ? (P.glider ? -0.3 : -1.25) : P.mantle ? -0.35 : 0, Math.min(1, dt * 5));
   // pickaxe swing animation
   P.swing = Math.max(0, P.swing - dt * 4);
-  const pitch = it && it.key === 'pickaxe' ? -0.4 - Math.sin(P.swing * Math.PI) * 1.4 : P.pitch;
-  P.model.update(dt, P.pos, P.faceYaw, pitch);
+  P.model.update(dt, P.pos, P.faceYaw, P.skydive ? 0 : P.pitch, true, clamp(P.kick * 10, 0, 1));
   updateGrass(P.pos.x, P.pos.z);
 }
 
@@ -1625,7 +1644,8 @@ function updateRemote(dt) {
   r.deathT = 0;
   r.vel = r.target.clone().sub(r.pos).multiplyScalar(10);
   r.pos.lerp(r.target, Math.min(1, dt * 12));
-  r.model.play(r.anim || 'Idle');
+  if (r.anim && r.anim === 'Wave' && r.model.emote !== 'Wave') r.model.playEmote('Wave'); else if (r.anim !== 'Wave') r.model.play(r.anim || 'Idle');
+  r.model.setUpper(r.upper);
   r.model.tilt.rotation.x = r.skydive ? -1.0 : 0;
   r.model.update(dt, r.pos, r.yaw, r.pitch);
 }
@@ -1634,7 +1654,7 @@ function sendState(dt) {
   stateT += dt; if (stateT < 0.066 || !Net.connected) return; stateT = 0;
   const P = G.player, it = curItem();
   send({ t: 'st', p: [+P.pos.x.toFixed(2), +P.pos.y.toFixed(2), +P.pos.z.toFixed(2)], y: +P.faceYaw.toFixed(3), pi: +P.pitch.toFixed(2), a: P.model.current || 'Idle',
-    w: P.build ? null : it && it.kind === 'weapon' ? it.key : null, r: it && it.rarity || 0, al: P.alive, sk: P.skydive, ob: P.onBarge, sk2: P.model.outfit });
+    w: P.build ? null : it && it.kind === 'weapon' ? it.key : null, r: it && it.rarity || 0, al: P.alive, sk: P.skydive, ob: P.onBarge, sk2: P.model.outfit, ub: P.model.upperBase });
 }
 
 // ---------------------------------------------------------------- camera

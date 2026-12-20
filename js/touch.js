@@ -25,6 +25,7 @@ const BUTTONS = [
   ['t_cone', 'CONE', 'cone', 'key:KeyG'],
   ['t_mat', 'MAT', 'mat', 'key:KeyB'],
   ['t_edit', 'EDIT', 'edit', 'key:KeyF'],
+  ['t_emote', 'WAVE', 'emote', 'key:KeyT'],
   ['t_map', 'MAP', 'map', 'map'],
 ];
 

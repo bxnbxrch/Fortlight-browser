@@ -30,10 +30,12 @@ export function setCharacterSources(list, fallback) {
       };
       m.material = Array.isArray(m.material) ? m.material.map(fix) : fix(m.material);
     });
+    splitClips(clips);
     OUTFITS.push({ key, name, scene: gltf.scene, clips });
   }
   if (!OUTFITS.length && fallback) { // the three.js soldier already faces -Z
     const clips = {}; for (const c of fallback.animations) clips[c.name] = c;
+    splitClips(clips);
     OUTFITS.push({ key: 'soldier', name: 'Soldier', scene: fallback.scene, clips });
     MODEL_YAW_OFFSET = 0;
   }
@@ -48,11 +50,28 @@ function fallbackBody(color) {
   return g;
 }
 
+// Bones from the torso up play the "upper" layer; hips and legs play the "lower" layer. Splitting lets a character
+// run or strafe with its legs while the upper body aims, shoots, reloads or swings.
+const UPPER_BONE = /^(Torso|Chest|Neck|Head|Shoulder|UpperArm|LowerArm|Wrist|Index|Middle|Ring|Pinky|Thumb)|mixamorig(Spine1|Spine2|Neck|Head|.*Shoulder|.*Arm|.*Hand)/;
+function splitClips(clips) {
+  for (const name of Object.keys(clips)) {
+    const c = clips[name];
+    const isUp = (t) => UPPER_BONE.test(t.name.split('.')[0]);
+    clips[name + '@U'] = new THREE.AnimationClip(name + '@U', c.duration, c.tracks.filter(isUp));
+    clips[name + '@L'] = new THREE.AnimationClip(name + '@L', c.duration, c.tracks.filter(t => !isUp(t)));
+  }
+}
+
+const _q = new THREE.Quaternion(), _q2 = new THREE.Quaternion(), _axis = new THREE.Vector3(), _m = new THREE.Matrix4();
 export class CharacterModel {
   // outfit: index into OUTFITS (wraps), tint: optional colour multiply (used only when there is a single outfit)
   constructor(scene, { tint = null, shadows = false, outfit = 0 } = {}) {
     this.root = new THREE.Group();
-    this.actions = {}; this.current = null; this.dead = false;
+    this.actions = {}; this.dead = false;
+    this.lower = { name: null, action: null }; this.upper = { name: null, action: null };
+    this.upperBase = null;     // persistent upper-body pose (null = follow the legs)
+    this.shot = null;          // one-shot upper-body clip { name, until }
+    this.t = 0; this.current = null; this.emote = null;
     const o = OUTFITS.length ? OUTFITS[((outfit % OUTFITS.length) + OUTFITS.length) % OUTFITS.length] : null;
     this.outfit = o ? o.key : null;
     if (o) {
@@ -66,8 +85,10 @@ export class CharacterModel {
       });
       this.mixer = new THREE.AnimationMixer(this.model);
       for (const name in o.clips) this.actions[name] = this.mixer.clipAction(o.clips[name]);
-      if (this.actions.Death) { this.actions.Death.setLoop(THREE.LoopOnce, 1); this.actions.Death.clampWhenFinished = true; }
+      for (const n of ['Death@L', 'Death@U']) if (this.actions[n]) { this.actions[n].setLoop(THREE.LoopOnce, 1); this.actions[n].clampWhenFinished = true; }
       this.hand = this.model.getObjectByName('WristR') || this.model.getObjectByName('mixamorigRightHand');
+      this.torso = this.model.getObjectByName('Torso') || this.model.getObjectByName('mixamorigSpine1');
+      this.chest = this.model.getObjectByName('Chest') || this.model.getObjectByName('mixamorigSpine2');
       this.play('Idle');
     } else {
       this.model = fallbackBody(tint || 0x4a6a8a);
@@ -80,31 +101,69 @@ export class CharacterModel {
     this.gun = null; this.gunKey = null;
     scene.add(this.root);
     this._v = new THREE.Vector3();
+    this.calibrateMelee();
   }
-  // Game code asks for Idle / Walk / Run (and strafes); pick the armed variants when holding a gun
+  get armed() { return !!this.gunKey && !this.gunKey.startsWith('pickaxe'); }
+  has(name) { return !!this.actions[name + '@L']; }
   resolve(name) {
-    const gun = this.gunKey && !this.gunKey.startsWith('pickaxe');
-    if (name === 'Idle' && gun && this.actions.Idle_Gun) return 'Idle_Gun';
-    if (name === 'Run_Shoot' && !gun) return 'Run';
-    if (!this.actions[name]) return name.startsWith('Run') ? 'Run' : name.startsWith('Walk') ? 'Walk' : 'Idle';
+    if (name === 'Run_Shoot' && !this.armed) return 'Run';
+    if (!this.has(name)) return name.startsWith('Run') ? 'Run' : name.startsWith('Walk') ? 'Walk' : 'Idle';
     return name;
   }
-  play(name, timeScale = 1, fade = 0.2) {
-    if (this.dead) return;
-    name = this.resolve(name);
-    const a = this.actions[name];
-    if (!a) return;
+  // cross-fade one layer to clip `name` (a base clip name; the layer suffix is added here)
+  fadeLayer(layer, name, suffix, timeScale, fade, restart = false) {
+    const a = this.actions[name + suffix]; if (!a) return;
     a.timeScale = timeScale;
-    if (this.current === name) return;
-    const prev = this.actions[this.current];
+    if (layer.name === name && !restart) return;
+    const prev = layer.action;
     a.reset().setEffectiveWeight(1).play();
-    if (prev) prev.crossFadeTo(a, fade, false);
+    if (prev && prev !== a) prev.crossFadeTo(a, fade, false);
+    layer.name = name; layer.action = a;
+  }
+  // legs (and, unless overridden, the upper body too) play this locomotion clip
+  play(name, timeScale = 1, fade = 0.2) {
+    if (this.dead || !this.mixer) return;
+    if (this.emote) { if (name === 'Idle') return; this.emote = null; }
+    name = this.resolve(name);
+    this.fadeLayer(this.lower, name, '@L', timeScale, fade);
+    this.current = name;
+    this.lowerScale = timeScale;
+  }
+  // persistent upper-body pose: e.g. 'Idle_Gun' (carry), 'Idle_Gun_Pointing' (aim), 'Interact' (reload / heal), null = follow legs
+  setUpper(name) { this.upperBase = name && this.has(name) ? name : null; }
+  // one-shot upper-body action (shoot, swing, flinch); `len` seconds, or the clip length at this speed
+  fire(name, timeScale = 1, len = 0, priority = 1) {
+    if (this.dead || !this.has(name)) return;
+    if (this.emote) this.stopEmote();
+    if (this.shot && this.shot.until > this.t && this.shot.priority > priority) return;
+    const dur = len || this.actions[name + '@U']._clip.duration / timeScale;
+    this.shot = { name, until: this.t + dur, priority };
+    this.fadeLayer(this.upper, name, '@U', timeScale, 0.06, true);
+  }
+  // full-body emote that plays until the character moves or acts
+  playEmote(name) {
+    if (this.dead || !this.has(name)) return;
+    this.emote = name; this.shot = null;
+    this.fadeLayer(this.lower, name, '@L', 1, 0.3, true); this.fadeLayer(this.upper, name, '@U', 1, 0.3, true);
     this.current = name;
   }
-  // death: the Death clip if there is one, otherwise tip over. Returns true while it should keep animating.
+  stopEmote() { if (this.emote) { this.emote = null; this.lower.name = null; this.play('Idle'); } }
+  updateUpper() {
+    if (this.dead || this.emote || !this.mixer) return;
+    if (this.shot && this.shot.until > this.t) return;
+    this.shot = null;
+    const want = this.upperBase || this.lower.name;
+    if (!want) return;
+    if (want === this.lower.name) {
+      this.fadeLayer(this.upper, want, '@U', this.lowerScale || 1, 0.18);
+      // keep arms in step with the legs when both play the same clip
+      if (this.upper.action && this.lower.action && Math.abs(this.upper.action.time - this.lower.action.time) > 0.05) this.upper.action.time = this.lower.action.time;
+    } else this.fadeLayer(this.upper, want, '@U', 1, 0.15);
+  }
+  // death: the Death clip on both layers if there is one, otherwise tip over. Returns true while it should keep animating.
   die(deathT) {
-    if (this.actions.Death) {
-      if (!this.dead) { const prev = this.actions[this.current]; const a = this.actions.Death; a.reset().play(); if (prev) prev.crossFadeTo(a, 0.15, false); this.current = 'Death'; this.dead = true; }
+    if (this.has('Death')) {
+      if (!this.dead) { this.emote = null; this.shot = null; this.fadeLayer(this.lower, 'Death', '@L', 1, 0.15, true); this.fadeLayer(this.upper, 'Death', '@U', 1, 0.15, true); this.current = 'Death'; this.dead = true; }
       this.tilt.rotation.x = 0;
       return true;
     }
@@ -112,7 +171,31 @@ export class CharacterModel {
     this.tilt.rotation.x = Math.min(1.45, deathT * 4);
     return false;
   }
-  revive() { if (!this.dead) return; this.dead = false; if (this.actions.Death) this.actions.Death.stop(); this.current = null; this.tilt.rotation.x = 0; this.play('Idle', 1, 0); }
+  revive() {
+    if (!this.dead) return;
+    this.dead = false; this.shot = null; this.emote = null;
+    if (this.mixer) { this.mixer.stopAllAction(); this.lower = { name: null, action: null }; this.upper = { name: null, action: null }; }
+    this.tilt.rotation.x = 0; this.play('Idle', 1, 0);
+  }
+  // Work out how the pickaxe sits in the hand: pose the sword idle, then find the rotation that makes the handle
+  // point up and forward. During swings the pickaxe then follows the hand bone exactly.
+  calibrateMelee() {
+    if (!this.hand || !this.has('Idle_Sword')) return;
+    const a = this.actions['Idle_Sword@U'], b = this.actions['Idle_Sword@L'];
+    a.reset().play(); b.reset().play(); a.setEffectiveWeight(1); b.setEffectiveWeight(1);
+    const saveL = this.lower.action, saveU = this.upper.action;
+    if (saveL) saveL.stop(); if (saveU) saveU.stop();
+    this.mixer.update(0);
+    this.root.updateMatrixWorld(true);
+    const handQ = this.hand.getWorldQuaternion(new THREE.Quaternion());
+    const rootQ = this.root.getWorldQuaternion(new THREE.Quaternion());
+    const local = rootQ.invert().multiply(handQ);                                   // hand in root space
+    const want = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.55, 0, 0));  // handle up, head tipped forward
+    this.meleeOffset = local.invert().multiply(want);
+    a.stop(); b.stop();
+    this.lower = { name: null, action: null }; this.upper = { name: null, action: null };
+    this.play('Idle', 1, 0);
+  }
   setWeapon(key, rarity = 0) {
     const id = key ? key + ':' + rarity : null;
     if (id === this.gunKey) return;
@@ -121,20 +204,49 @@ export class CharacterModel {
     this.gunKey = id;
     if (this.gun) this.root.add(this.gun);
   }
-  // yaw = facing, aimPitch = weapon pitch
-  update(dt, pos, yaw, aimPitch = 0, animate = true) {
+  // yaw = facing, aimPitch = where the character looks (bends the spine when armed), kick = recoil 0..1
+  update(dt, pos, yaw, aimPitch = 0, animate = true, kick = 0) {
     this.root.position.copy(pos);
     this.root.rotation.y = yaw;
-    if (this.mixer && animate) this.mixer.update(dt);
+    if (this.mixer && animate) {
+      this.t += dt;
+      this.updateUpper();
+      // undo last frame's spine bend first: clips that don't key these bones would otherwise let it pile up
+      if (this.bent) { for (const [bone, q] of this.bent) bone.quaternion.copy(q); this.bent = null; }
+      this.mixer.update(dt);
+      // bend the spine to look up and down (split across torso and chest), in character space
+      if (this.torso && !this.dead && !this.emote) {
+        const bend = clampN(aimPitch, -1.1, 1.1) * (this.armed || this.upperBase ? 1 : 0.5);
+        this.root.updateMatrixWorld(true);
+        _axis.set(1, 0, 0).applyQuaternion(this.root.quaternion);              // character's right, in world space
+        this.bent = [];
+        for (const bone of [this.torso, this.chest]) {
+          if (!bone) continue;
+          this.bent.push([bone, bone.quaternion.clone()]);
+          bone.parent.getWorldQuaternion(_q2);
+          _q.setFromAxisAngle(_axis, bend * 0.5);
+          // local' = parentWorld^-1 * Q * parentWorld * local
+          bone.quaternion.premultiply(_q2.clone().invert().multiply(_q).multiply(_q2));
+          bone.updateMatrixWorld(true);
+        }
+      }
+    }
     if (this.gun) {
-      // keep the weapon in the right hand but always pointed where the character aims
       if (this.hand) {
         this.root.updateMatrixWorld(true);
         this.hand.getWorldPosition(this._v);
         this.root.worldToLocal(this._v);
         this.gun.position.copy(this._v);
       } else this.gun.position.set(0.3, 1.25, -0.2);
-      this.gun.rotation.set(aimPitch, 0, 0);
+      if (this.gun.userData.melee && this.hand && this.meleeOffset) {
+        // pickaxe follows the hand bone so swings and runs move it naturally
+        this.hand.getWorldQuaternion(_q); this.root.getWorldQuaternion(_q2);
+        this.gun.quaternion.copy(_q2.invert().multiply(_q).multiply(this.meleeOffset));
+      } else {
+        // guns stay pointed where the character aims, with a little kick back
+        this.gun.rotation.set(aimPitch + kick * 0.25, 0, 0);
+        if (kick) this.gun.position.addScaledVector(new THREE.Vector3(0, Math.sin(aimPitch), Math.cos(aimPitch)), kick * 0.08);
+      }
     }
   }
   muzzleWorld(out) {
@@ -143,6 +255,7 @@ export class CharacterModel {
   }
   dispose(scene) { scene.remove(this.root); }
 }
+const clampN = (v, a, b) => Math.max(a, Math.min(b, v));
 
 // ---------------------------------------------------------------- weapon models
 const matCache = {};
