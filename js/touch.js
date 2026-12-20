@@ -23,6 +23,8 @@ const BUTTONS = [
   ['t_floor', 'FLOOR', 'floor', 'key:KeyC'],
   ['t_ramp', 'RAMP', 'ramp', 'key:KeyV'],
   ['t_cone', 'CONE', 'cone', 'key:KeyG'],
+  ['t_mat', 'MAT', 'mat', 'key:KeyB'],
+  ['t_edit', 'EDIT', 'edit', 'key:KeyF'],
   ['t_map', 'MAP', 'map', 'map'],
 ];
 

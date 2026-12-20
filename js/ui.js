@@ -1,6 +1,6 @@
 // DOM HUD: bars, hotbar, minimap, compass, kill feed, prompts, menus.
 import * as THREE from 'three';
-import { G, WEAPONS, CONSUMABLES, RARITY, AMMO_TYPES, AMMO_LABEL, WORLD, clamp } from './config.js';
+import { G, WEAPONS, CONSUMABLES, RARITY, AMMO_TYPES, AMMO_LABEL, WORLD, BUILD_MATS, MAT_KEYS, clamp } from './config.js';
 import { POIS } from './world.js';
 
 const $ = (id) => document.getElementById(id);
@@ -14,6 +14,9 @@ export function init(h) {
   $('quality').value = handlers.quality;
   $('quality').onchange = (e) => handlers.setQuality(e.target.value);
   $('sens').value = handlers.sens;
+  $('skin').innerHTML = handlers.skins.map(c => `<option value="${c.key}">${c.name}</option>`).join('');
+  $('skin').value = handlers.skin;
+  $('skin').onchange = (e) => handlers.setSkin(e.target.value);
   $('sens').oninput = (e) => handlers.setSens(+e.target.value);
   $('againBtn').onclick = () => handlers.again();
   $('menuBtn').onclick = () => { $('endScreen').classList.add('hidden'); showMenu(); };
@@ -60,22 +63,40 @@ export function hitmarker(head, kill) {
   clearTimeout(hmT); hmT = setTimeout(() => (h.className = ''), 140);
 }
 const dmgNums = [];
-export function damageNumber(pos, dmg, head) {
-  const el = document.createElement('div'); el.className = 'dmgnum' + (head ? ' head' : ''); el.textContent = dmg;
+export function damageNumber(pos, dmg, head, kind = '') {
+  const el = document.createElement('div'); el.className = 'dmgnum' + (head ? ' head' : '') + (kind ? ' ' + kind : ''); el.textContent = dmg;
   $('dmgNums').appendChild(el);
   dmgNums.push({ el, pos: pos.clone().add(new THREE.Vector3((Math.random() - 0.5) * 0.4, 0.3, 0)), t: 0 });
 }
+// "ELIMINATED <name>" in the middle of the screen, with your running count
+let elimT = null;
+export function elimBanner(name, n) {
+  const e = $('elimBanner');
+  e.innerHTML = `<small>ELIMINATED</small>${name.toUpperCase()}<em>${n} ELIM${n === 1 ? '' : 'S'}</em>`;
+  e.classList.remove('show'); void e.offsetWidth; e.classList.add('show');
+  clearTimeout(elimT); elimT = setTimeout(() => e.classList.remove('show'), 2600);
+}
+let stormT = null;
+export function stormBanner(S) {
+  const e = $('stormBanner');
+  const txt = S.state === 'shrink' ? 'THE STORM IS CLOSING IN' : S.state === 'wait' ? `STORM EYE SHRINKS IN ${fmt(S.left)}` : 'FINAL CIRCLE';
+  e.textContent = txt; e.classList.remove('show'); void e.offsetWidth; e.classList.add('show');
+  clearTimeout(stormT); stormT = setTimeout(() => e.classList.remove('show'), 3500);
+}
+export function matPulse(m) { const e = $('m_' + m); if (!e) return; e.classList.remove('pulse'); void e.offsetWidth; e.classList.add('pulse'); }
 export function damageFlash(a) { const d = $('damageOverlay'); d.style.opacity = a; setTimeout(() => (d.style.opacity = 0), 160); }
 export function damageDirection(worldAngle) {
   const rel = worldAngle - Math.atan2(-Math.sin(G.player.yaw), -Math.cos(G.player.yaw));
   const el = document.createElement('div'); el.className = 'dmgdir'; el.style.transform = `translate(-50%,-50%) rotate(${-rel}rad)`;
   $('hud').appendChild(el); setTimeout(() => el.remove(), 900);
 }
-export function endScreen({ win, place, kills, guest }) {
+export function endScreen({ win, place, kills, guest, dmg = 0, harvested = 0, built = 0, time = 0, headshots = 0 }) {
   document.exitPointerLock && document.exitPointerLock();
-  $('endTitle').textContent = win ? '#1 · LAST SQUAD STANDING' : `ELIMINATED · #${place}`;
+  $('endTitle').innerHTML = win ? '<span class="big">#1</span>VICTORY' : `<span class="big">#${place}</span>ELIMINATED`;
   $('endTitle').className = win ? 'win' : '';
-  $('endStats').textContent = `${kills} elimination${kills === 1 ? '' : 's'}`;
+  const stat = (l, v) => `<div><b>${v}</b><span>${l}</span></div>`;
+  $('endStats').innerHTML = stat('Placed', '#' + place) + stat('Eliminations', kills) + stat('Damage dealt', dmg) + stat('Headshots', headshots) +
+    stat('Materials gathered', harvested) + stat('Pieces built', built) + stat('Time survived', fmt(Math.max(0, time)));
   $('againBtn').disabled = guest; $('againBtn').textContent = guest ? 'HOST STARTS NEXT ROUND' : 'PLAY AGAIN';
   $('endScreen').classList.remove('hidden');
 }
@@ -86,18 +107,21 @@ export function update(dt, extra) {
   const P = G.player; if (!P) return;
   $('healthFill').style.width = clamp(P.hp, 0, 100) + '%'; $('healthNum').textContent = Math.ceil(P.hp);
   $('shieldFill').style.width = clamp(P.shield, 0, 100) + '%'; $('shieldNum').textContent = Math.ceil(P.shield);
-  $('matsNum').textContent = P.mats;
+  for (const m of MAT_KEYS) {
+    const e = $('m_' + m); e.lastChild.textContent = P.mats[m];
+    e.classList.toggle('sel', !!P.build && P.bmat === m);
+  }
   $('aliveCount').textContent = extra.alive; $('killCount').textContent = P.kills;
   // storm
   const S = G.storm;
   if (S) {
     const out = extra.outside;
-    $('stormText').textContent = S.state === 'wait' ? `Storm shrinks in ${fmt(S.left)}` : S.state === 'shrink' ? `Storm closing · ${fmt(S.left)}` : 'Final circle';
+    $('stormText').innerHTML = (S.state === 'wait' ? `Storm eye shrinks in <b>${fmt(S.left)}</b>` : S.state === 'shrink' ? `Storm closing · <b>${fmt(S.left)}</b>` : 'Final circle');
     $('stormOverlay').style.opacity = out && P.alive && !P.onBarge && !P.skydive ? 1 : 0; // no storm tint while still in the air
   }
   // hotbar
   const it = P.inv[P.slot];
-  const sig = JSON.stringify(P.inv) + P.slot + (P.build || '');
+  const sig = JSON.stringify(P.inv) + P.slot + (P.build || '') + P.bmat;
   if (sig !== lastHotbar) {
     lastHotbar = sig;
     $('hotbar').innerHTML = P.inv.map((s, i) => {
@@ -109,6 +133,7 @@ export function update(dt, extra) {
     }).join('');
     $('buildBar').classList.toggle('hidden', !P.build);
     for (const k of ['wall', 'floor', 'ramp', 'cone']) $('b_' + k).classList.toggle('on', P.build === k);
+    $('b_mat').innerHTML = `<i style="background:${BUILD_MATS[P.bmat].icon}"></i>${BUILD_MATS[P.bmat].name}`;
   }
   const w = it && it.kind === 'weapon' ? WEAPONS[it.key] : null;
   if (w && w.kind === 'gun' && !P.build) {
@@ -132,6 +157,8 @@ export function update(dt, extra) {
   if (ia && P.alive) {
     $('prompt').classList.remove('hidden');
     if (ia.chest) $('prompt').innerHTML = '<kbd>E</kbd> Open chest';
+    else if (ia.drop) $('prompt').innerHTML = '<kbd>E</kbd> Open <span style="color:#58b8ff">supply drop</span>';
+    else if (ia.abox) $('prompt').innerHTML = '<kbd>E</kbd> Open ammo box';
     else {
       const l = ia.loot.item;
       const nm = l.kind === 'weapon' ? `<span style="color:${RARITY[l.rarity].color}">${RARITY[l.rarity].name} ${WEAPONS[l.key].name}</span>` : `${CONSUMABLES[l.key].name} ×${l.count}`;
@@ -173,6 +200,7 @@ function drawMinimap() {
   const k = N / range, toMap = (x, z) => [(x - P.pos.x) * k + N / 2, (z - P.pos.z) * k + N / 2];
   drawStorm(g, toMap, k, N);
   for (const ch of G.chests) if (!ch.opened && ch.pos.distanceTo(P.pos) < 60) { const [x, y] = toMap(ch.pos.x, ch.pos.z); g.fillStyle = '#ffc845'; g.fillRect(x - 2, y - 2, 4, 4); }
+  drawDrops(g, toMap);
   if (G.remote && G.remote.alive && G.match.running) { const [x, y] = toMap(G.remote.pos.x, G.remote.pos.z); dot(g, x, y, '#6dff9a'); }
   g.restore();
   arrow(g, N / 2, N / 2, P.yaw, '#fff');
@@ -183,11 +211,19 @@ function drawStorm(g, toMap, k, N) {
   const S = G.storm; if (!S) return;
   const [cx, cy] = toMap(S.cur.x, S.cur.z);
   g.save();
-  g.fillStyle = 'rgba(255,110,50,0.35)';
+  g.fillStyle = 'rgba(140,60,230,0.42)';
   g.beginPath(); g.rect(-10, -10, N * 4 + 20, N * 4 + 20); g.arc(cx, cy, S.cur.r * k, 0, Math.PI * 2, true); g.fill('evenodd');
-  g.strokeStyle = '#ff8a4a'; g.lineWidth = 2; g.beginPath(); g.arc(cx, cy, S.cur.r * k, 0, Math.PI * 2); g.stroke();
+  g.strokeStyle = '#b77bff'; g.lineWidth = 2; g.beginPath(); g.arc(cx, cy, S.cur.r * k, 0, Math.PI * 2); g.stroke();
   if (S.next) { const [nx, ny] = toMap(S.next.x, S.next.z); g.strokeStyle = '#ffffff'; g.setLineDash([5, 4]); g.beginPath(); g.arc(nx, ny, Math.max(S.next.r * k, 1), 0, Math.PI * 2); g.stroke(); g.setLineDash([]); }
   g.restore();
+}
+function drawDrops(g, toMap) {
+  for (const d of G.drops || []) {
+    if (d.opened) continue;
+    const [x, y] = toMap(d.pos.x, d.pos.z);
+    g.fillStyle = '#58b8ff'; g.strokeStyle = '#002'; g.lineWidth = 1.5;
+    g.beginPath(); g.moveTo(x, y - 6); g.lineTo(x + 6, y); g.lineTo(x, y + 6); g.lineTo(x - 6, y); g.closePath(); g.fill(); g.stroke();
+  }
 }
 function dot(g, x, y, c) { g.fillStyle = c; g.strokeStyle = '#000'; g.lineWidth = 1.5; g.beginPath(); g.arc(x, y, 4, 0, Math.PI * 2); g.fill(); g.stroke(); }
 function arrow(g, x, y, yaw, c) {
@@ -211,6 +247,7 @@ function drawFullMap() {
     g.font = 'bold 15px Rajdhani, sans-serif'; g.lineWidth = 3; g.strokeStyle = 'rgba(0,0,0,0.75)'; g.fillStyle = '#fff';
     g.strokeText(p.name.toUpperCase(), x, y); g.fillText(p.name.toUpperCase(), x, y);
   }
+  drawDrops(g, toMap);
   if (G.remote && G.remote.alive && G.match.running) { const [x, y] = toMap(G.remote.pos.x, G.remote.pos.z); dot(g, x, y, '#6dff9a'); }
   const [px, py] = toMap(P.pos.x, P.pos.z); arrow(g, px, py, P.yaw, '#ffb238');
   // grid

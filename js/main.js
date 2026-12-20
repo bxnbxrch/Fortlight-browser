@@ -7,9 +7,9 @@ import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { G, QUALITY, ASSETS, PH_NAMES, phUrl } from './config.js';
+import { G, QUALITY, ASSETS, PH_NAMES, phUrl, CHARACTERS } from './config.js';
 import { buildWorld } from './world.js';
-import { setCharacterSource } from './characters.js';
+import { setCharacterSources, OUTFITS } from './characters.js';
 import * as Game from './game.js';
 import * as UI from './ui.js';
 import { isTouch, initTouch, enterMobileMode, updateTouch } from './touch.js';
@@ -86,16 +86,21 @@ async function load() {
   const res = G.q.texRes || '1k';
   const colorUrl = (n) => (res !== '1k' && PH_NAMES[n] ? phUrl(n, 'diff', res) : ASSETS.tex[n]);
   const nrmNames = G.q.pbr ? Object.keys(PH_NAMES) : [];
-  const [texs, nrms, soldier, rock] = await Promise.all([
+  // Low loads four outfits (bots reuse them); higher presets load the whole wardrobe
+  const skin = localStorage.getItem('fl_skin') || CHARACTERS[0].key;
+  let wanted = qKey === 'low' ? CHARACTERS.slice(0, 4) : CHARACTERS;
+  if (!wanted.some(c => c.key === skin)) wanted = [CHARACTERS.find(c => c.key === skin) || CHARACTERS[0], ...wanted.slice(0, 3)];
+  const [texs, nrms, chars, rock] = await Promise.all([
     Promise.all(names.map(n => tex(colorUrl(n)))),
     Promise.all(nrmNames.map(n => tex(phUrl(n, 'nor_gl', res)))),
-    gltf(ASSETS.soldier), gltf(ASSETS.rock)]);
+    Promise.all(wanted.map(c => gltf(c.url))), gltf(ASSETS.rock)]);
+  const soldier = chars.some(Boolean) ? null : await gltf(ASSETS.soldier);
   G.tex = {}; names.forEach((n, i) => (G.tex[n] = texs[i]));
   G.nrm = {}; nrmNames.forEach((n, i) => (G.nrm[n] = nrms[i]));
   UI.setLoading(0.9, 'Building the island…');
   await new Promise(r => setTimeout(r, 30));
   buildWorld(scene, G.q, rock);
-  setCharacterSource(soldier);
+  setCharacterSources(wanted.map((c, i) => ({ key: c.key, name: c.name, gltf: chars[i] })), soldier);
   Game.initGame();
   Game.initNet();
   setupPost();
@@ -119,7 +124,7 @@ canvas.addEventListener('mousedown', (e) => {
   if (!G.match || !G.match.running) return;
   if (!locked()) { lock(); return; }
   if (e.button === 0) { I.lmb = true; I.lmbPressed = true; }
-  if (e.button === 2) I.rmb = true;
+  if (e.button === 2) { I.rmb = true; I.rmbPressed = true; }
 });
 addEventListener('mouseup', (e) => { if (e.button === 0) I.lmb = false; if (e.button === 2) I.rmb = false; });
 addEventListener('mousemove', (e) => { if (!isTouch && locked()) Game.onMouseMove(e.movementX, e.movementY); });
@@ -136,6 +141,8 @@ UI.init({
   resume: () => lock(),
   join: (id) => Game.joinPeer(id),
   setQuality: (q) => { localStorage.setItem('fl_quality', q); location.reload(); },
+  setSkin: (k) => { localStorage.setItem('fl_skin', k); if (OUTFITS.some(o => o.key === k)) Game.setSkin(k); else location.reload(); },
+  skins: CHARACTERS, skin: localStorage.getItem('fl_skin') || CHARACTERS[0].key,
   setSens: (s) => { localStorage.setItem('fl_sens', s); Game.input.sens = 0.0022 * s; },
 });
 

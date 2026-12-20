@@ -1,18 +1,44 @@
-// Animated character models (Mixamo-rigged soldier) and procedural weapon models.
+// Animated character models and procedural weapon models.
+// Characters are Quaternius "Ultimate Modular" outfits (CC0): every outfit shares one skeleton and animation set
+// (Idle, Idle_Gun, Walk, Run, Run_Back/Left/Right, Run_Shoot, Roll, Death...). Falls back to the three.js soldier.
 import * as THREE from 'three';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { G, RARITY, CONSUMABLES } from './config.js';
 
-// The soldier model already faces -Z, which matches our yaw convention (-sin yaw, 0, -cos yaw).
-export const MODEL_YAW_OFFSET = 0;
+// Quaternius outfits face +Z; our yaw convention looks down -Z, so turn them around.
+export let MODEL_YAW_OFFSET = Math.PI;
 
-let base = null, clips = {}, modelScale = 1, modelLift = 0;
-export function setCharacterSource(gltf) {
-  base = gltf ? gltf.scene : null;
-  if (gltf) for (const c of gltf.animations) clips[c.name] = c;
-  // The soldier is authored at ~1.75 m with its origin at the feet, so no rescale is needed.
-  modelScale = 1; modelLift = 0;
+// outfits: [{ key, name, scene, clips }]
+export const OUTFITS = [];
+export function setCharacterSources(list, fallback) {
+  OUTFITS.length = 0;
+  for (const { key, name, gltf } of list) {
+    if (!gltf) continue;
+    const clips = {};
+    for (const c of gltf.animations) clips[c.name.split('|').pop()] = c;
+    // The outfits ship half-metallic, which reads almost black without reflections: make them matte cloth/skin,
+    // and use the cheaper Lambert material on the non-PBR presets.
+    const conv = new Map();
+    gltf.scene.traverse(m => {
+      if (!m.isMesh) return;
+      const fix = (x) => {
+        if (conv.has(x)) return conv.get(x);
+        let y;
+        if (G.q && G.q.pbr) { y = x; y.metalness = 0; y.roughness = /Eye/.test(x.name) ? 0.3 : 0.75; }
+        else y = new THREE.MeshLambertMaterial({ color: x.color, name: x.name });
+        conv.set(x, y); return y;
+      };
+      m.material = Array.isArray(m.material) ? m.material.map(fix) : fix(m.material);
+    });
+    OUTFITS.push({ key, name, scene: gltf.scene, clips });
+  }
+  if (!OUTFITS.length && fallback) { // the three.js soldier already faces -Z
+    const clips = {}; for (const c of fallback.animations) clips[c.name] = c;
+    OUTFITS.push({ key: 'soldier', name: 'Soldier', scene: fallback.scene, clips });
+    MODEL_YAW_OFFSET = 0;
+  }
 }
+export const outfitIndex = (key) => Math.max(0, OUTFITS.findIndex(o => o.key === key));
 
 function fallbackBody(color) {
   const g = new THREE.Group();
@@ -23,35 +49,49 @@ function fallbackBody(color) {
 }
 
 export class CharacterModel {
-  constructor(scene, { tint = null, shadows = false } = {}) {
+  // outfit: index into OUTFITS (wraps), tint: optional colour multiply (used only when there is a single outfit)
+  constructor(scene, { tint = null, shadows = false, outfit = 0 } = {}) {
     this.root = new THREE.Group();
-    this.actions = {}; this.current = null;
-    if (base) {
-      this.model = SkeletonUtils.clone(base);
-      this.model.scale.setScalar(modelScale);
-      this.model.traverse(o => {
-        if (o.isMesh) {
-          o.castShadow = shadows;
-          if (tint) { o.material = o.material.clone(); o.material.color = new THREE.Color(tint); }
+    this.actions = {}; this.current = null; this.dead = false;
+    const o = OUTFITS.length ? OUTFITS[((outfit % OUTFITS.length) + OUTFITS.length) % OUTFITS.length] : null;
+    this.outfit = o ? o.key : null;
+    if (o) {
+      this.model = SkeletonUtils.clone(o.scene);
+      const tintIt = tint && OUTFITS.length === 1;
+      this.model.traverse(m => {
+        if (m.isMesh) {
+          m.castShadow = shadows; m.frustumCulled = false; // skinned bounds don't follow the animation
+          if (tintIt) { m.material = m.material.clone(); m.material.color = new THREE.Color(tint); }
         }
       });
       this.mixer = new THREE.AnimationMixer(this.model);
-      for (const name in clips) this.actions[name] = this.mixer.clipAction(clips[name]);
-      this.hand = this.model.getObjectByName('mixamorigRightHand');
+      for (const name in o.clips) this.actions[name] = this.mixer.clipAction(o.clips[name]);
+      if (this.actions.Death) { this.actions.Death.setLoop(THREE.LoopOnce, 1); this.actions.Death.clampWhenFinished = true; }
+      this.hand = this.model.getObjectByName('WristR') || this.model.getObjectByName('mixamorigRightHand');
       this.play('Idle');
     } else {
       this.model = fallbackBody(tint || 0x4a6a8a);
     }
     this.model.rotation.y = MODEL_YAW_OFFSET;
     // tilt pivots around the hips for skydiving / falling over
-    this.tilt = new THREE.Group(); this.tilt.position.y = 1.0; this.model.position.y = -1.0 + (base ? modelLift : 0);
+    this.tilt = new THREE.Group(); this.tilt.position.y = 1.0; this.model.position.y = -1.0;
     this.tilt.add(this.model);
     this.root.add(this.tilt);
     this.gun = null; this.gunKey = null;
     scene.add(this.root);
     this._v = new THREE.Vector3();
   }
+  // Game code asks for Idle / Walk / Run (and strafes); pick the armed variants when holding a gun
+  resolve(name) {
+    const gun = this.gunKey && !this.gunKey.startsWith('pickaxe');
+    if (name === 'Idle' && gun && this.actions.Idle_Gun) return 'Idle_Gun';
+    if (name === 'Run_Shoot' && !gun) return 'Run';
+    if (!this.actions[name]) return name.startsWith('Run') ? 'Run' : name.startsWith('Walk') ? 'Walk' : 'Idle';
+    return name;
+  }
   play(name, timeScale = 1, fade = 0.2) {
+    if (this.dead) return;
+    name = this.resolve(name);
     const a = this.actions[name];
     if (!a) return;
     a.timeScale = timeScale;
@@ -61,6 +101,18 @@ export class CharacterModel {
     if (prev) prev.crossFadeTo(a, fade, false);
     this.current = name;
   }
+  // death: the Death clip if there is one, otherwise tip over. Returns true while it should keep animating.
+  die(deathT) {
+    if (this.actions.Death) {
+      if (!this.dead) { const prev = this.actions[this.current]; const a = this.actions.Death; a.reset().play(); if (prev) prev.crossFadeTo(a, 0.15, false); this.current = 'Death'; this.dead = true; }
+      this.tilt.rotation.x = 0;
+      return true;
+    }
+    this.dead = true;
+    this.tilt.rotation.x = Math.min(1.45, deathT * 4);
+    return false;
+  }
+  revive() { if (!this.dead) return; this.dead = false; if (this.actions.Death) this.actions.Death.stop(); this.current = null; this.tilt.rotation.x = 0; this.play('Idle', 1, 0); }
   setWeapon(key, rarity = 0) {
     const id = key ? key + ':' + rarity : null;
     if (id === this.gunKey) return;
@@ -141,6 +193,11 @@ export function makeWeaponModel(key, rarity = 0) {
 export function makeItemModel(item) {
   if (item.kind === 'weapon') return makeWeaponModel(item.key, item.rarity);
   const g = new THREE.Group();
+  if (item.kind === 'mat') {
+    const c = { wood: 0x9a6a3a, stone: 0x9a9088, metal: 0xc0c8d0 }[item.mat];
+    for (let i = 0; i < 3; i++) box(g, 0.34, 0.08, 0.2, 0, 0.05 + i * 0.09, 0, mat(c, { metalness: item.mat === 'metal' ? 0.7 : 0.05, roughness: item.mat === 'metal' ? 0.35 : 0.85 })).rotation.y = i * 0.4;
+    return g;
+  }
   if (item.kind === 'ammo') {
     const c = { light: 0xd9c36b, medium: 0x8fbf6b, heavy: 0x6b8fbf, shells: 0xd9734a }[item.type];
     box(g, 0.32, 0.2, 0.22, 0, 0.1, 0, mat(0x3c4a3a, { metalness: 0.2 }));

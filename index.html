@@ -41,11 +41,13 @@
     <div id="prompt" class="hidden"></div>
     <div id="useBar" class="hidden"><div id="useLabel"></div><div class="bar"><div id="useFill"></div></div></div>
     <div id="toast"></div>
+    <div id="elimBanner"></div>
+    <div id="stormBanner"></div>
 
     <div id="bottomLeft" class="panel">
       <div class="stat"><span class="lbl">SHIELD</span><div class="bar shield"><div id="shieldFill"></div></div><span class="num" id="shieldNum">0</span></div>
       <div class="stat"><span class="lbl">HEALTH</span><div class="bar health"><div id="healthFill"></div></div><span class="num" id="healthNum">100</span></div>
-      <div id="mats"><span class="woodIcon"></span> WOOD <b id="matsNum">0</b></div>
+      <div id="mats"><div class="mat" id="m_wood"><i></i><b>0</b></div><div class="mat" id="m_stone"><i></i><b>0</b></div><div class="mat" id="m_metal"><i></i><b>0</b></div></div>
     </div>
 
     <div id="bottomRight">
@@ -56,7 +58,8 @@
 
     <div id="buildBar" class="panel hidden">
       <div id="b_wall"><kbd>Q</kbd> Wall</div><div id="b_floor"><kbd>C</kbd> Floor</div><div id="b_ramp"><kbd>V</kbd> Ramp</div><div id="b_cone"><kbd>G</kbd> Cone</div>
-      <span class="hint">Click to place · hold to keep placing</span>
+      <div id="b_mat"></div>
+      <span class="hint">Click to place · hold to keep placing · RMB / <kbd>B</kbd> material · <kbd>F</kbd> edit wall</span>
     </div>
 
     <div id="stormOverlay"></div>
@@ -85,6 +88,7 @@
             <div class="row">Graphics
               <select id="quality"><option value="low">Low (fastest)</option><option value="medium">Medium</option><option value="high">High</option><option value="ultra">Ultra (4K, high-end GPU)</option></select>
             </div>
+            <div class="row">Outfit <select id="skin"></select></div>
             <div class="row">Mouse sensitivity <input id="sens" type="range" min="0.3" max="2.5" step="0.1"></div>
             <div class="muted">Changing graphics reloads the page.</div>
           </div>
@@ -94,12 +98,14 @@
             <div><kbd>LMB</kbd> fire / use · <kbd>RMB</kbd> aim · <kbd>R</kbd> reload</div>
             <div><kbd>1</kbd>–<kbd>6</kbd> / wheel switch slot · <kbd>E</kbd> open / pick up</div>
             <div><kbd>Q</kbd> wall · <kbd>C</kbd> floor · <kbd>V</kbd> ramp · <kbd>G</kbd> cone · <kbd>M</kbd> map</div>
+            <div>Building: RMB / <kbd>B</kbd> wood → stone → metal · <kbd>F</kbd> edit a wall (door, window…)</div>
+            <div>Jump into a ledge to climb it. Long falls hurt.</div>
             <div class="touchOnly">On a phone: left thumb moves (push past the edge to sprint), drag anywhere to look, buttons on the right.</div>
-            <div>Pickaxe (slot 1) on trees gives wood.</div>
+            <div>Pickaxe: trees &amp; crates give wood, rocks &amp; houses stone, warehouses metal. Hit the amber spot for double.</div>
           </div>
         </div>
       </div>
-      <div class="credits">Character &amp; animations: three.js example soldier (Mixamo). Rocks &amp; textures: Poly Haven (CC0).</div>
+      <div class="credits">Characters &amp; animations: Quaternius (CC0), via Poly Pizza. Rocks &amp; textures: Poly Haven (CC0).</div>
     </div>
   </div>
 

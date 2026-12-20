@@ -17,7 +17,19 @@ export const QUALITY = {
             pbr: true, texRes: '2k', reflections: true, post: true, rockKeep: 0.6, bladeGrass: true },
 };
 
-// Poly Haven assets are CC0. The soldier (with Mixamo animations) ships with the three.js examples.
+// Poly Haven assets are CC0. Characters are Quaternius "Ultimate Modular" outfits (CC0), served by Poly Pizza.
+// The three.js example soldier is only a fallback if none of them load.
+const PP = 'https://static.poly.pizza/';
+export const CHARACTERS = [
+  { key: 'adventurer', name: 'Adventurer', url: PP + '69689495-028d-4b81-8678-792338a5693e.glb' },
+  { key: 'hoodie',     name: 'Hoodie',     url: PP + 'bcd66ec5-5e81-4901-a222-47abc875fe2a.glb' },
+  { key: 'punk',       name: 'Punk',       url: PP + 'e56f23b5-3270-406f-8924-f77cad980c43.glb' },
+  { key: 'swat',       name: 'Tactical',   url: PP + '713f6535-f4f3-4367-a4c6-ced126ae0936.glb' },
+  { key: 'scout',      name: 'Scout',      url: PP + 'ba7a1955-ea51-4cb9-a561-188bdef0a6c7.glb' },
+  { key: 'casual',     name: 'Casual',     url: PP + '90a9e2d4-053f-42f1-99a2-8f5e1180ea7f.glb' },
+  { key: 'worker',     name: 'Worker',     url: PP + '3a5f3056-ffe6-42eb-bd52-122afcbd22b2.glb' },
+  { key: 'business',   name: 'Business',   url: PP + 'e599abbe-7d73-488c-9d7e-3ead281e705c.glb' },
+];
 const PH = 'https://dl.polyhaven.org/file/ph-assets/Textures/jpg/';
 const ph = (n) => `${PH}1k/${n}/${n}_diff_1k.jpg`;
 // Poly Haven texture names behind each material key (used for higher-res color and normal maps)
@@ -78,7 +90,17 @@ export const CONSUMABLES = {
   shieldL: { name: 'Shield Flask', time: 5,   shield: 50, cap: 100, stack: 3,  color: '#3b8cff' },
 };
 
-export const AMMO_TYPES = ['light', 'medium', 'heavy', 'shells'];
+// Build materials: wood goes up fast but is weak; stone is the middle ground; metal is slow but tough.
+// hp: finished health, start: share of health a piece has the moment it is placed, time: seconds to finish.
+export const BUILD_MATS = {
+  wood:  { name: 'Wood',  hp: 150, start: 0.6,  time: 2.5, tex: 'build',    color: '#8a6a48', icon: 'linear-gradient(135deg,#c08a52,#6b4422)' },
+  stone: { name: 'Stone', hp: 300, start: 0.3,  time: 6,   tex: 'brick',    color: '#9a8478', icon: 'linear-gradient(135deg,#c9c0b4,#6c625a)' },
+  metal: { name: 'Metal', hp: 500, start: 0.15, time: 9,   tex: 'metal',    color: '#8d969e', icon: 'linear-gradient(135deg,#dfe6ec,#5d6872)' },
+};
+export const MAT_KEYS = ['wood', 'stone', 'metal'];
+export const MAT_CAP = 999;
+
+export const AMMO_TYPES =['light', 'medium', 'heavy', 'shells'];
 export const AMMO_LABEL = { light: 'Light', medium: 'Medium', heavy: 'Heavy', shells: 'Shells' };
 
 export const BOT_NAMES = ['Rook', 'Vesper', 'Talon', 'Juniper', 'Moss', 'Quill', 'Ember', 'Drift', 'Cobalt', 'Wren', 'Sable', 'Onyx',

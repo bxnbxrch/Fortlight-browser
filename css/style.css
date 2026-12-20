@@ -64,9 +64,32 @@ kbd { display: inline-block; min-width: 20px; padding: 0 5px; border: 1px solid 
 .bar.health div { background: linear-gradient(90deg, #45c96a, #8ff08a); }
 .bar.shield div { background: linear-gradient(90deg, #3a8cff, #7fd2ff); }
 .stat .num { width: 34px; text-align: right; font-size: 20px; font-weight: 700; }
-#mats { font-size: 15px; font-weight: 700; opacity: 0.9; display: flex; align-items: center; gap: 6px; }
-#mats b { font-size: 19px; color: var(--accent); }
-.woodIcon { width: 14px; height: 14px; border-radius: 3px; background: linear-gradient(135deg, #b5814a, #6b4422); display: inline-block; }
+.dmgnum.shield { color: #6fc8ff; }
+.dmgnum.mat { color: #fff; font-size: 18px; }
+.dmgnum.mat.head { color: #ffd23a; font-size: 22px; }
+.dmgnum.self { color: #ff6b6b; }
+#mats { display: flex; gap: 6px; margin-top: 4px; }
+#mats .mat { display: flex; align-items: center; gap: 5px; background: rgba(0,0,0,0.3); border: 2px solid transparent; border-radius: 6px; padding: 2px 8px 2px 4px; font-weight: 700; transition: border-color 0.15s, transform 0.15s; }
+#mats .mat i { width: 18px; height: 18px; border-radius: 4px; display: inline-block; transform: rotate(45deg) scale(0.8); }
+#mats .mat b { font-size: 18px; min-width: 28px; text-align: right; }
+#m_wood i { background: linear-gradient(135deg,#c08a52,#6b4422); }
+#m_stone i { background: linear-gradient(135deg,#c9c0b4,#6c625a); }
+#m_metal i { background: linear-gradient(135deg,#dfe6ec,#5d6872); }
+#mats .mat.sel { border-color: var(--teal); }
+#mats .mat.pulse { animation: matpulse 0.35s; }
+@keyframes matpulse { 40% { transform: scale(1.15); } }
+#b_mat { display: flex; align-items: center; gap: 6px; opacity: 1 !important; color: #fff; padding-left: 10px; border-left: 1px solid rgba(255,255,255,0.2); }
+#b_mat i { width: 14px; height: 14px; border-radius: 3px; display: inline-block; }
+#elimBanner { position: absolute; left: 50%; top: 64%; transform: translateX(-50%) scale(0.9); text-align: center; font-size: 30px; font-weight: 700; letter-spacing: 2px;
+  text-shadow: 0 2px 6px #000; opacity: 0; pointer-events: none; color: #fff; }
+#elimBanner small { display: block; font-size: 15px; color: #ff5a5a; letter-spacing: 4px; }
+#elimBanner em { display: block; font-style: normal; font-size: 14px; color: var(--accent); letter-spacing: 3px; }
+#elimBanner.show { animation: elim 2.6s forwards; }
+@keyframes elim { 0% { opacity: 0; transform: translateX(-50%) scale(1.4); } 8% { opacity: 1; transform: translateX(-50%) scale(1); } 80% { opacity: 1; } 100% { opacity: 0; transform: translateX(-50%) scale(1); } }
+#stormBanner { position: absolute; left: 50%; top: 11%; transform: translateX(-50%); font-size: 24px; font-weight: 700; letter-spacing: 3px; color: #e2c6ff;
+  background: linear-gradient(90deg, transparent, rgba(90,30,170,0.7), transparent); padding: 6px 80px; opacity: 0; pointer-events: none; text-shadow: 0 2px 4px #000; white-space: nowrap; }
+#stormBanner.show { animation: stormb 3.5s forwards; }
+@keyframes stormb { 0% { opacity: 0; } 10% { opacity: 1; } 85% { opacity: 1; } 100% { opacity: 0; } }
 
 #bottomRight { position: absolute; right: 14px; bottom: 14px; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
 #ammoBox { padding: 4px 14px 6px; font-weight: 700; text-align: right; }
@@ -88,7 +111,7 @@ kbd { display: inline-block; min-width: 20px; padding: 0 5px; border: 1px solid 
 #buildBar div.on { opacity: 1; color: var(--teal); }
 #buildBar .hint { font-size: 13px; opacity: 0.6; font-weight: 500; }
 
-#stormOverlay { position: absolute; inset: 0; background: radial-gradient(ellipse at center, rgba(255,110,40,0.08), rgba(200,60,30,0.45)); opacity: 0; transition: opacity 0.5s; }
+#stormOverlay { position: absolute; inset: 0; background: radial-gradient(ellipse at center, rgba(150,70,255,0.12), rgba(80,20,160,0.55)); opacity: 0; transition: opacity 0.5s; }
 #damageOverlay { position: absolute; inset: 0; background: radial-gradient(ellipse at center, transparent 50%, rgba(220,20,20,0.6)); opacity: 0; transition: opacity 0.25s; }
 .dmgdir { position: absolute; left: 50%; top: 50%; width: 0; height: 0; animation: fadeout 0.9s forwards; }
 .dmgdir::before { content: ''; position: absolute; left: -40px; top: -170px; width: 80px; height: 26px; border-radius: 50%; border-top: 6px solid rgba(255,60,60,0.9); }
@@ -126,9 +149,14 @@ button.small { padding: 4px 10px; background: rgba(255,255,255,0.14); color: #ff
 .credits { margin-top: 18px; font-size: 13px; opacity: 0.5; }
 #pause { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,0.45); z-index: 8; font-size: 48px; font-weight: 700; letter-spacing: 4px; cursor: pointer; }
 #pause small { display: block; font-size: 18px; text-align: center; opacity: 0.8; letter-spacing: 1px; }
-#endTitle { font-size: 64px; margin: 0 0 6px; letter-spacing: 3px; }
-#endTitle.win { color: var(--accent); }
-#endStats { font-size: 22px; margin-bottom: 26px; opacity: 0.85; }
+#endTitle { font-size: 56px; margin: 0 0 18px; letter-spacing: 6px; }
+#endTitle .big { display: block; font-size: 120px; line-height: 1; letter-spacing: 0; }
+#endTitle.win { color: var(--accent); text-shadow: 0 0 40px rgba(255,178,56,0.55); animation: winpop 0.7s ease-out; }
+@keyframes winpop { 0% { transform: scale(1.8); opacity: 0; } 100% { transform: scale(1); opacity: 1; } }
+#endStats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin: 0 auto 26px; max-width: 640px; }
+#endStats div { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; padding: 10px 8px; }
+#endStats b { display: block; font-size: 30px; color: #fff; }
+#endStats span { font-size: 13px; opacity: 0.65; letter-spacing: 1px; text-transform: uppercase; }
 
 /* ---------------------------------------------------------------- touch / mobile */
 html, body { overscroll-behavior: none; -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; }
@@ -151,12 +179,15 @@ body.touch .touchOnly { display: block; color: var(--teal); }
 .a_jump { right: calc(118px + env(safe-area-inset-right)); bottom: 56px; }
 .a_reload { right: calc(44px + env(safe-area-inset-right)); bottom: 182px; width: 46px; height: 46px; }
 .a_use { right: calc(190px + env(safe-area-inset-right)); bottom: 92px; background: rgba(255,200,69,0.4); border-color: #ffc845; }
-.a_wall, .a_floor, .a_ramp, .a_cone, .a_map { top: calc(8px + env(safe-area-inset-top)); width: 48px; height: 40px; border-radius: 10px; font-size: 11px; }
+.a_wall, .a_floor, .a_ramp, .a_cone, .a_map, .a_mat, .a_edit { top: calc(8px + env(safe-area-inset-top)); width: 48px; height: 40px; border-radius: 10px; font-size: 11px; }
 .a_map { right: calc(8px + env(safe-area-inset-right)); }
 .a_wall { right: calc(62px + env(safe-area-inset-right)); }
 .a_floor { right: calc(116px + env(safe-area-inset-right)); }
 .a_ramp { right: calc(170px + env(safe-area-inset-right)); }
 .a_cone { right: calc(224px + env(safe-area-inset-right)); }
+.a_mat { right: calc(278px + env(safe-area-inset-right)); }
+.a_edit { right: calc(332px + env(safe-area-inset-right)); }
+body.touch #elimBanner { font-size: 20px; top: 58%; } body.touch #stormBanner { font-size: 15px; top: 16%; }
 #t_rotate { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(5,10,16,0.92); font-size: 24px; font-weight: 700; z-index: 20; pointer-events: auto; text-align: center; padding: 20px; }
 
 /* compact HUD on touch devices */
