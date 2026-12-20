@@ -1,7 +1,7 @@
 // Gameplay: player, camera, combat, bots, building, loot, storm and two-player co-op.
 import * as THREE from 'three';
 import { G, WEAPONS, CONSUMABLES, RARITY, BOT_NAMES, STORM_PHASES, CELL, LEVEL_H, PLAYER_R, WORLD, rng, clamp, lerp } from './config.js';
-import { terrainHeight, groundHeight, resolveCollisions, raycast, setTreeAlive, glowTexture, POIS, updateGrass, ensureTex, rampHeight } from './world.js';
+import { terrainHeight, groundHeight, resolveCollisions, raycast, setTreeAlive, glowTexture, POIS, updateGrass, ensureTex, rampHeight, surfaceMat } from './world.js';
 import { CharacterModel, makeItemModel } from './characters.js';
 import * as UI from './ui.js';
 
@@ -175,7 +175,7 @@ export function initGame() {
   // build ghost
   G.ghost = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: 0x5ad0ff, transparent: true, opacity: 0.35, depthWrite: false }));
   G.ghost.visible = false; G.scene.add(G.ghost);
-  G.pieceMat = new THREE.MeshLambertMaterial({ map: ensureTex(G.tex.build, '#8a6a48') });
+  G.pieceMat = surfaceMat('build', '#8a6a48');
 }
 
 function resetMatch() {
@@ -1019,7 +1019,8 @@ let frame = 0;
 export function update(dt) {
   frame++;
   updateFx(dt);
-  if (G.water && G.water.material.normalMap) { G.water.material.normalMap.offset.x += dt * 0.012; G.water.material.normalMap.offset.y += dt * 0.007; }
+  if (G.water && G.water.material.uniforms && G.water.material.uniforms.time) G.water.material.uniforms.time.value += dt * 0.6;
+  else if (G.water && G.water.material.normalMap) { G.water.material.normalMap.offset.x += dt * 0.012; G.water.material.normalMap.offset.y += dt * 0.007; }
   for (const c of G.chests) if (!c.opened) c.glow.material.opacity = 0.55 + Math.sin(G.time * 3 + c.id) * 0.25;
   for (const l of G.loot) { l.spin += dt; l.model.rotation.y = l.spin; l.model.position.y = Math.sin(l.spin * 2) * 0.06; }
   if (G.match.running) {

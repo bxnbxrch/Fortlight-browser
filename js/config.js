@@ -9,12 +9,19 @@ export const PLAYER_R = 0.4;  // character collision radius
 export const QUALITY = {
   low:    { label: 'Low',    pixelRatio: 0.8, aa: false, shadows: false, shadowSize: 0,    terrainSeg: 160, trees: 520,  rocks: 26, grass: 0,    view: 280, bots: 14, clouds: 8 },
   medium: { label: 'Medium', pixelRatio: 1,   aa: false, shadows: true,  shadowSize: 1024, terrainSeg: 200, trees: 850,  rocks: 42, grass: 2500, view: 340, bots: 20, clouds: 14 },
-  high:   { label: 'High',   pixelRatio: Math.min(window.devicePixelRatio || 1, 1.5), aa: true, shadows: true, shadowSize: 2048, terrainSeg: 256, trees: 1300, rocks: 64, grass: 6000, view: 480, bots: 24, clouds: 20 },
+  high:   { label: 'High',   pixelRatio: Math.min(window.devicePixelRatio || 1, 1.5), aa: true, shadows: true, shadowSize: 2048, terrainSeg: 256, trees: 1300, rocks: 64, grass: 6000, view: 480, bots: 24, clouds: 20, pbr: true },
+  // Ultra: native resolution up to 4K, 2K PBR textures, reflective water, AO + bloom + SMAA. For high-end GPUs.
+  ultra:  { label: 'Ultra',  pixelRatio: Math.min(window.devicePixelRatio || 1, 2), aa: false, shadows: true, shadowSize: 4096, shadowBox: 70, terrainSeg: 384, trees: 2200, rocks: 110, grass: 16000, view: 900, bots: 24, clouds: 28,
+            pbr: true, texRes: '2k', reflections: true, post: true, rockKeep: 0.6 },
 };
 
 // Poly Haven assets are CC0. The soldier (with Mixamo animations) ships with the three.js examples.
-const PH = 'https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/';
-const ph = (n) => `${PH}${n}/${n}_diff_1k.jpg`;
+const PH = 'https://dl.polyhaven.org/file/ph-assets/Textures/jpg/';
+const ph = (n) => `${PH}1k/${n}/${n}_diff_1k.jpg`;
+// Poly Haven texture names behind each material key (used for higher-res color and normal maps)
+export const PH_NAMES = { grass: 'leafy_grass', rock: 'rocky_terrain_02', sand: 'coast_sand_01', bark: 'bark_brown_02', planks: 'wood_planks', build: 'brown_planks_05',
+  brick: 'red_brick_03', plaster: 'plastered_wall', roof: 'roof_tiles', concrete: 'concrete_wall_004', metal: 'metal_plate' };
+export const phUrl = (key, kind, res) => `${PH}${res}/${PH_NAMES[key]}/${PH_NAMES[key]}_${kind}_${res}.jpg`;
 export const ASSETS = {
   soldier: 'https://threejs.org/examples/models/gltf/Soldier.glb',
   rock: 'https://dl.polyhaven.org/file/ph-assets/Models/gltf/1k/rock_09/rock_09_1k.gltf',

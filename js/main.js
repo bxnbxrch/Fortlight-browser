@@ -1,7 +1,13 @@
 // Bootstrap: renderer, asset loading, input, main loop.
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { G, QUALITY, ASSETS } from './config.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { G, QUALITY, ASSETS, PH_NAMES, phUrl } from './config.js';
 import { buildWorld } from './world.js';
 import { setCharacterSource } from './characters.js';
 import * as Game from './game.js';
@@ -19,7 +25,7 @@ renderer.setSize(innerWidth, innerHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 0.85;
 renderer.shadowMap.enabled = G.q.shadows;
-renderer.shadowMap.type = qKey === 'high' ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
+renderer.shadowMap.type = qKey === 'high' || qKey === 'ultra' ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
 document.getElementById('game').appendChild(renderer.domElement);
 const canvas = renderer.domElement;
 
@@ -28,9 +34,42 @@ const camera = new THREE.PerspectiveCamera(72, innerWidth / innerHeight, 0.1, G.
 G.scene = scene; G.camera = camera; G.renderer = renderer; G.time = 0;
 window.__fl = { G, Game }; // handy for poking at the game from the dev console
 
+// Ultra: ambient occlusion + subtle bloom + SMAA. Any pass that fails to start is skipped.
+let composer = null;
+function setupPost() {
+  if (!G.q.post) return;
+  try {
+    composer = new EffectComposer(renderer);
+    composer.addPass(new RenderPass(scene, camera));
+    try {
+      const ao = new GTAOPass(scene, camera, innerWidth, innerHeight);
+      ao.updateGtaoMaterial({ radius: 0.6, distanceExponent: 1.5, thickness: 1.5, scale: 1.2, samples: 12 });
+      ao.blendIntensity = 0.85;
+      // AO renders depth/normals with an override material that ignores transparency and alpha-tested
+      // cut-outs, so sprites (clouds, glows), leaf/grass cards and the storm wall would come out as solid
+      // dark quads. Hide them for the AO pass only.
+      const aoRender = ao.render.bind(ao), hidden = [];
+      ao.render = (...args) => {
+        scene.traverseVisible(o => {
+          const m = o.material;
+          if (o.isSprite || (m && !Array.isArray(m) && (m.transparent || m.alphaTest > 0))) hidden.push(o);
+        });
+        for (const o of hidden) o.visible = false;
+        try { aoRender(...args); } finally { for (const o of hidden) o.visible = true; hidden.length = 0; }
+      };
+      composer.addPass(ao);
+    } catch (e) { console.warn('AO unavailable', e); }
+    composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.22, 0.45, 0.92));
+    const pr = renderer.getPixelRatio();
+    composer.addPass(new SMAAPass(innerWidth * pr, innerHeight * pr));
+    composer.addPass(new OutputPass()); // tone mapping + sRGB last, as in the three.js SMAA example
+  } catch (e) { console.warn('post-processing disabled', e); composer = null; }
+}
+
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
+  if (composer) composer.setSize(innerWidth, innerHeight);
 });
 
 // ---------------------------------------------------------------- loading
@@ -44,14 +83,22 @@ async function load() {
   const tex = (url) => new Promise(res => tl.load(url, res, undefined, () => { console.warn('texture failed', url); res(null); }));
   const gltf = (url) => new Promise(res => gl.load(url, res, undefined, () => { console.warn('model failed', url); res(null); }));
   const names = Object.keys(ASSETS.tex);
-  const [texs, soldier, rock] = await Promise.all([Promise.all(names.map(n => tex(ASSETS.tex[n]))), gltf(ASSETS.soldier), gltf(ASSETS.rock)]);
+  const res = G.q.texRes || '1k';
+  const colorUrl = (n) => (res !== '1k' && PH_NAMES[n] ? phUrl(n, 'diff', res) : ASSETS.tex[n]);
+  const nrmNames = G.q.pbr ? Object.keys(PH_NAMES) : [];
+  const [texs, nrms, soldier, rock] = await Promise.all([
+    Promise.all(names.map(n => tex(colorUrl(n)))),
+    Promise.all(nrmNames.map(n => tex(phUrl(n, 'nor_gl', res)))),
+    gltf(ASSETS.soldier), gltf(ASSETS.rock)]);
   G.tex = {}; names.forEach((n, i) => (G.tex[n] = texs[i]));
+  G.nrm = {}; nrmNames.forEach((n, i) => (G.nrm[n] = nrms[i]));
   UI.setLoading(0.9, 'Building the island…');
   await new Promise(r => setTimeout(r, 30));
   buildWorld(scene, G.q, rock);
   setCharacterSource(soldier);
   Game.initGame();
   Game.initNet();
+  setupPost();
   renderer.compile(scene, camera);
   UI.setLoading(1, 'Ready');
   UI.showMenu();
@@ -113,7 +160,7 @@ function loop(now) {
   }
   UI.setPaused(running && !G.match.over && !locked() && document.getElementById('endScreen').classList.contains('hidden') && document.getElementById('menu').classList.contains('hidden'));
   updateTouch();
-  renderer.render(scene, camera);
+  if (composer) composer.render(dt); else renderer.render(scene, camera);
   fpsN++; fpsT += dt;
   if (fpsT > 0.5) { fpsEl.textContent = Math.round(fpsN / fpsT) + ' FPS'; fpsN = 0; fpsT = 0; }
 }

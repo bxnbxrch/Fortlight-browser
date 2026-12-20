@@ -20,4 +20,4 @@ On phones and tablets (landscape): left thumb moves (push past the edge to sprin
 
 ## Assets
 
-Loaded at runtime (internet needed): the three.js example soldier with Mixamo animations, and CC0 rocks and textures from Poly Haven. Graphics presets (Low / Medium / High) are in the main menu; Low is the default for low-spec PCs.
+Loaded at runtime (internet needed): the three.js example soldier with Mixamo animations, and CC0 rocks and textures from Poly Haven. Graphics presets are in the main menu: Low (default, for low-spec PCs and phones), Medium, High (PBR materials) and Ultra (native up to 4K, 2K scanned textures with normal maps, sky-lit PBR, reflective water, 4096 shadows, ambient occlusion, bloom and SMAA; downloads about 75 MB of textures and is meant for high-end GPUs).

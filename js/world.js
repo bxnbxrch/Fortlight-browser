@@ -2,6 +2,7 @@
 import * as THREE from 'three';
 import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
 import { Sky } from 'three/addons/objects/Sky.js';
+import { Water } from 'three/addons/objects/Water.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { SimplifyModifier } from 'three/addons/modifiers/SimplifyModifier.js';
 import { G, WORLD, rng, LEVEL_H, CELL, sstep, clamp } from './config.js';
@@ -80,6 +81,17 @@ function fallbackTex(color) {
   return new THREE.CanvasTexture(c);
 }
 export function ensureTex(t, color) { return prepTex(t || fallbackTex(color)); }
+export function prepNormal(t, repeat = 1) {
+  if (!t) return null;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = 8; t.repeat.set(repeat, repeat);
+  return t; // normal maps stay in linear color space
+}
+// Standard (PBR) material with a scanned normal map on High/Ultra, cheap Lambert otherwise.
+export function surfaceMat(key, color, opts = {}) {
+  const map = ensureTex(G.tex[key], color);
+  if (!G.q.pbr) return new THREE.MeshLambertMaterial({ map, color: opts.color ?? 0xffffff });
+  return new THREE.MeshStandardMaterial({ map, normalMap: prepNormal(G.nrm && G.nrm[key]), roughness: 0.85, metalness: 0, ...opts });
+}
 
 // ---------------------------------------------------------------- terrain
 function buildTerrain(scene, q) {
@@ -113,9 +125,29 @@ function buildTerrain(scene, q) {
 
   const T = G.tex;
   const tG = ensureTex(T.grass, '#5d7a3a'), tR = ensureTex(T.rock, '#7a746c'), tS = ensureTex(T.sand, '#c9b48a');
-  const mat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  const pbr = q.pbr && G.nrm && G.nrm.grass && G.nrm.rock && G.nrm.sand;
+  let mat;
+  if (pbr) {
+    // world-space uv so the normal-map tangent frame lines up with our splat sampling
+    const uvs = new Float32Array(W * W * 2);
+    for (let k = 0; k < W * W; k++) { uvs[k * 2] = pos[k * 3]; uvs[k * 2 + 1] = pos[k * 3 + 2]; }
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.92, metalness: 0, normalMap: prepNormal(G.nrm.grass) });
+  } else mat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  const nG = pbr && prepNormal(G.nrm.grass), nR = pbr && prepNormal(G.nrm.rock), nS = pbr && prepNormal(G.nrm.sand);
   mat.onBeforeCompile = (sh) => {
     sh.uniforms.tG = { value: tG }; sh.uniforms.tR = { value: tR }; sh.uniforms.tS = { value: tS };
+    if (pbr) {
+      sh.uniforms.nG = { value: nG }; sh.uniforms.nR = { value: nR }; sh.uniforms.nS = { value: nS };
+      sh.fragmentShader = 'uniform sampler2D nG;\nuniform sampler2D nR;\nuniform sampler2D nS;\n' +
+        sh.fragmentShader.replace('#include <normal_fragment_maps>', `
+          vec3 n1 = texture2D(nG, vTUv * 0.12).xyz * 2.0 - 1.0;
+          vec3 n2 = texture2D(nR, vTUv * 0.07).xyz * 2.0 - 1.0;
+          vec3 n3 = texture2D(nS, vTUv * 0.09).xyz * 2.0 - 1.0;
+          vec3 mapN = normalize(n1 * vSplat.x + n2 * vSplat.y + n3 * vSplat.z + vec3(0.0, 0.0, 0.001));
+          mapN.xy *= normalScale;
+          normal = normalize(tbn * mapN);`);
+    }
     sh.vertexShader = 'attribute vec3 splat;\nvarying vec3 vSplat;\nvarying vec2 vTUv;\n' +
       sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nvSplat = splat; vTUv = position.xz;');
     sh.fragmentShader = 'uniform sampler2D tG;\nuniform sampler2D tR;\nuniform sampler2D tS;\nvarying vec3 vSplat;\nvarying vec2 vTUv;\n' +
@@ -141,13 +173,23 @@ function buildSky(scene, q) {
   G.sunDir = sun.clone();
   G.sky = sky;
 
-  scene.add(new THREE.HemisphereLight(0xd6e8ff, 0x5a6040, 1.15));
+  if (q.pbr && G.renderer) {
+    // image-based lighting: bake the sky into an environment map for realistic PBR reflections
+    const envScene = new THREE.Scene(); const envSky = new Sky(); envSky.scale.setScalar(1000);
+    for (const k in u) envSky.material.uniforms[k].value = u[k].value;
+    envScene.add(envSky);
+    const pm = new THREE.PMREMGenerator(G.renderer);
+    scene.environment = pm.fromScene(envScene).texture;
+    pm.dispose();
+    scene.environmentIntensity = 0.55; // r163+; harmless on r160
+  }
+  scene.add(new THREE.HemisphereLight(0xd6e8ff, 0x5a6040, q.pbr ? 0.6 : 1.15));
   const dl = new THREE.DirectionalLight(0xfff1dc, 2.6);
   dl.position.copy(sun).multiplyScalar(100);
   if (q.shadows) {
     dl.castShadow = true;
     dl.shadow.mapSize.set(q.shadowSize, q.shadowSize);
-    const c = dl.shadow.camera; c.left = c.bottom = -45; c.right = c.top = 45; c.near = 1; c.far = 260;
+    const sb = q.shadowBox || 45; const c = dl.shadow.camera; c.left = c.bottom = -sb; c.right = c.top = sb; c.near = 1; c.far = 300;
     dl.shadow.bias = -0.0006; dl.shadow.normalBias = 0.04;
   }
   scene.add(dl); scene.add(dl.target);
@@ -179,6 +221,18 @@ function buildSky(scene, q) {
 
 function buildWater(scene) {
   const wn = G.tex.water;
+  if (G.q.reflections && wn) {
+    wn.wrapS = wn.wrapT = THREE.RepeatWrapping;
+    const water = new Water(new THREE.PlaneGeometry(3000, 3000), {
+      textureWidth: 1024, textureHeight: 1024, waterNormals: wn, sunDirection: G.sunDir.clone(),
+      sunColor: 0xfff1dc, waterColor: 0x1d5568, distortionScale: 2.2, fog: true,
+    });
+    water.material.uniforms.size.value = 6;
+    water.rotation.x = -Math.PI / 2; water.position.y = WORLD.water;
+    scene.add(water);
+    G.water = water;
+    return;
+  }
   const mat = new THREE.MeshPhongMaterial({ color: 0x2b6e84, specular: 0x9fc4d4, shininess: 90, transparent: true, opacity: 0.86 });
   if (wn) {
     wn.wrapS = wn.wrapT = THREE.RepeatWrapping; wn.repeat.set(80, 80);
@@ -288,9 +342,11 @@ function buildTrees(scene, q) {
     trees.push({ x, z, y: h, s, type, rot: R() * Math.PI * 2, hp: 100, alive: true, r: 0.34 * s, h: (type === 'pine' ? 10 : 7.5) * s });
   }
   const barkTex = ensureTex(G.tex.bark, '#5a4632').clone(); barkTex.needsUpdate = true; barkTex.repeat.set(1, 3);
-  const barkMat = new THREE.MeshLambertMaterial({ map: barkTex });
-  const leafMat = new THREE.MeshLambertMaterial({ map: leafTexture(), alphaTest: 0.5, side: THREE.DoubleSide });
-  const pineMat = new THREE.MeshLambertMaterial({ map: pineTexture(), alphaTest: 0.5, side: THREE.DoubleSide });
+  const barkMat = q.pbr
+    ? new THREE.MeshStandardMaterial({ map: barkTex, roughness: 0.95, normalMap: G.nrm && G.nrm.bark ? (() => { const n = prepNormal(G.nrm.bark).clone(); n.needsUpdate = true; n.repeat.set(1, 3); return n; })() : null })
+    : new THREE.MeshLambertMaterial({ map: barkTex });
+  const leafMat = noBackfaceFlip(new THREE.MeshLambertMaterial({ map: leafTexture(), alphaTest: 0.5, side: THREE.DoubleSide }));
+  const pineMat = noBackfaceFlip(new THREE.MeshLambertMaterial({ map: pineTexture(), alphaTest: 0.5, side: THREE.DoubleSide }));
   const trunkGeo = new THREE.CylinderGeometry(0.15, 0.3, 1, 7, 1, true); trunkGeo.translate(0, 0.5, 0);
   const pines = trees.filter(t => t.type === 'pine'), leafs = trees.filter(t => t.type === 'leaf');
   const mk = (list, folGeo, folMat, trunkH) => {
@@ -332,38 +388,66 @@ export function setTreeAlive(t, alive) {
 
 // Grass cards that follow the player (medium/high only).
 let grassMesh = null, grassCenter = new V3(1e9, 0, 1e9);
+const GRASS_R = 40, GRASS_FADE = [14, 30], GRASS_STEP = 8; // fade ends well inside the patch, even after moving GRASS_STEP
+
+// Lambert lights the back of a double-sided card from below, which turns leaf/grass cards black when seen
+// from behind. Cards should light the same from both sides.
+export function noBackfaceFlip(mat) {
+  const prev = mat.onBeforeCompile;
+  mat.onBeforeCompile = (sh, r) => {
+    if (prev) prev(sh, r);
+    // includes are not expanded yet at this point, so swap in a patched copy of the chunk
+    sh.fragmentShader = sh.fragmentShader.replace('#include <normal_fragment_begin>',
+      THREE.ShaderChunk.normal_fragment_begin.replace('float faceDirection = gl_FrontFacing ? 1.0 : - 1.0;', 'float faceDirection = 1.0;'));
+  };
+  // distinct cache key per patched material, so three.js never reuses another material's program
+  const key = 'nbf:' + (prev ? prev.toString() : '');
+  mat.customProgramCacheKey = () => key;
+  return mat;
+}
+
 function buildGrass(scene, q) {
   if (!q.grass) return;
   const c = document.createElement('canvas'); c.width = 128; c.height = 128;
   const g = c.getContext('2d'); const R = rng(11);
-  for (let i = 0; i < 70; i++) {
-    const x = 6 + R() * 116, h = 50 + R() * 76, bend = (R() - 0.5) * 24;
-    g.strokeStyle = `hsl(${80 + R() * 30},${35 + R() * 20}%,${22 + R() * 20}%)`; g.lineWidth = 2 + R() * 2;
+  for (let i = 0; i < 90; i++) {
+    const x = 4 + R() * 120, h = 40 + R() * 84, bend = (R() - 0.5) * 22;
+    g.strokeStyle = `hsl(${78 + R() * 26},${32 + R() * 16}%,${30 + R() * 16}%)`; g.lineWidth = 1.5 + R() * 1.5;
     g.beginPath(); g.moveTo(x, 128); g.quadraticCurveTo(x + bend * 0.3, 128 - h * 0.6, x + bend, 128 - h); g.stroke();
   }
   const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
-  const p1 = new THREE.PlaneGeometry(1.4, 0.7); p1.translate(0, 0.35, 0);
+  // small tufts: ~0.55 m wide, ~0.3 m tall
+  const p1 = new THREE.PlaneGeometry(0.55, 0.32); p1.translate(0, 0.16, 0);
   const p2 = p1.clone().rotateY(Math.PI / 2);
   const geo = mergeGeometries([p1, p2]);
   const n = geo.attributes.normal; for (let i = 0; i < n.count; i++) n.setXYZ(i, 0, 1, 0);
-  const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.45, side: THREE.DoubleSide, color: 0xc8d8a0 });
+  const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.45, side: THREE.DoubleSide, color: 0xc4d29a });
+  mat.onBeforeCompile = (sh) => {
+    // shrink each tuft to nothing with distance from the camera, so the patch has no visible edge
+    sh.vertexShader = sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+      #ifdef USE_INSTANCING
+        vec3 gp = (modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+        transformed *= 1.0 - smoothstep(${GRASS_FADE[0].toFixed(1)}, ${GRASS_FADE[1].toFixed(1)}, distance(gp.xz, cameraPosition.xz));
+      #endif`);
+  };
+  noBackfaceFlip(mat);
   grassMesh = new THREE.InstancedMesh(geo, mat, q.grass);
   grassMesh.frustumCulled = false;
   scene.add(grassMesh);
 }
 export function updateGrass(px, pz) {
   if (!grassMesh) return;
-  if (Math.hypot(px - grassCenter.x, pz - grassCenter.z) < 12) return;
+  if (Math.hypot(px - grassCenter.x, pz - grassCenter.z) < GRASS_STEP) return;
   grassCenter.set(px, 0, pz);
   const n = grassMesh.count, R = rng((Math.floor(px) * 73856093) ^ (Math.floor(pz) * 19349663));
   const m = new THREE.Matrix4(), qt = new THREE.Quaternion(), up = new V3(0, 1, 0);
   let k = 0;
   for (let i = 0; i < n * 3 && k < n; i++) {
-    const a = R() * Math.PI * 2, d = Math.sqrt(R()) * 42;
+    const a = R() * Math.PI * 2, d = Math.sqrt(R()) * GRASS_R;
     const x = px + Math.cos(a) * d, z = pz + Math.sin(a) * d, h = terrainHeight(x, z);
     if (h < 1.5 || h > 50 || terrainSlopeY(x, z) < 0.85) continue;
-    qt.setFromAxisAngle(up, R() * 3.14); const s = 0.7 + R() * 0.8;
-    m.compose(new V3(x, h - 0.05, z), qt, new V3(s, s, s)); grassMesh.setMatrixAt(k++, m);
+    qt.setFromAxisAngle(up, R() * 3.14); const s = 0.6 + R() * 0.5;
+    m.compose(new V3(x, h - 0.03, z), qt, new V3(s, s * (0.8 + R() * 0.5), s)); grassMesh.setMatrixAt(k++, m);
   }
   m.makeScale(0, 0, 0); for (; k < n; k++) grassMesh.setMatrixAt(k, m);
   grassMesh.instanceMatrix.needsUpdate = true;
@@ -377,7 +461,7 @@ function buildRocks(scene, q, rockGltf) {
     rockGltf.scene.traverse(o => { if (o.isMesh && !geo) { geo = o.geometry.clone().applyMatrix4(o.matrixWorld); mat = o.material; } });
     if (geo) {
       // the scan is ~12k triangles; decimate it so dozens of instances stay cheap
-      const keep = { 160: 0.11, 200: 0.2, 256: 0.4 }[q.terrainSeg] || 0.15;
+      const keep = q.rockKeep || { 160: 0.11, 200: 0.2, 256: 0.4 }[q.terrainSeg] || 0.15;
       try {
         for (const k of Object.keys(geo.attributes)) if (!['position', 'normal', 'uv'].includes(k)) geo.deleteAttribute(k);
         geo = new SimplifyModifier().modify(geo, Math.floor(geo.attributes.position.count * (1 - keep)));
@@ -570,16 +654,18 @@ function buildBuildings(scene, q) {
   }
 
   const T = G.tex;
+  const pbr = q.pbr;
   const mats = {
-    planks: new THREE.MeshLambertMaterial({ map: ensureTex(T.planks, '#8a6a48') }),
-    plaster: new THREE.MeshLambertMaterial({ map: ensureTex(T.plaster, '#d8d2c4') }),
-    brick: new THREE.MeshLambertMaterial({ map: ensureTex(T.brick, '#8b4a3a') }),
-    roof: new THREE.MeshLambertMaterial({ map: ensureTex(T.roof, '#6b3a2e') }),
-    concrete: new THREE.MeshLambertMaterial({ map: ensureTex(T.concrete, '#9a9a96') }),
-    metal: new THREE.MeshLambertMaterial({ map: ensureTex(T.metal, '#7d8790'), color: 0xb8c4cc }),
-    glass: new THREE.MeshPhongMaterial({ color: 0x1d2b36, specular: 0x8fb4cc, shininess: 120 }),
-    trim: new THREE.MeshLambertMaterial({ color: 0xe8e4da }),
-    door: new THREE.MeshLambertMaterial({ map: ensureTex(T.planks, '#5a4030'), color: 0x8a6a55 }),
+    planks: surfaceMat('planks', '#8a6a48'),
+    plaster: surfaceMat('plaster', '#d8d2c4', { roughness: 0.95 }),
+    brick: surfaceMat('brick', '#8b4a3a', { roughness: 0.9 }),
+    roof: surfaceMat('roof', '#6b3a2e', { roughness: 0.8 }),
+    concrete: surfaceMat('concrete', '#9a9a96', { roughness: 0.95 }),
+    metal: surfaceMat('metal', '#7d8790', { color: 0xb8c4cc, roughness: 0.45, metalness: 0.7 }),
+    glass: pbr ? new THREE.MeshStandardMaterial({ color: 0x1a2630, roughness: 0.05, metalness: 0.9 })
+               : new THREE.MeshPhongMaterial({ color: 0x1d2b36, specular: 0x8fb4cc, shininess: 120 }),
+    trim: pbr ? new THREE.MeshStandardMaterial({ color: 0xe8e4da, roughness: 0.7 }) : new THREE.MeshLambertMaterial({ color: 0xe8e4da }),
+    door: surfaceMat('planks', '#5a4030', { color: 0x8a6a55 }),
   };
   for (const k in bucket) {
     const mesh = new THREE.Mesh(mergeGeometries(bucket[k]), mats[k]);
