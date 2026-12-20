@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Web Battle Royale Prototype</title>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: Arial, sans-serif; background: #111; }
+        #ui { position: absolute; top: 15px; left: 15px; color: white; background: rgba(0,0,0,0.6); padding: 15px; border-radius: 8px; pointer-events: auto; }
+        #crosshair { position: absolute; top: 50%; left: 50%; width: 10px; height: 10px; background: white; border-radius: 50%; transform: translate(-50%, -50%); pointer-events: none; }
+        input, button { padding: 5px; margin-top: 5px; border-radius: 4px; border: none; }
+        button { background: #28a745; color: white; cursor: pointer; font-weight: bold; }
+        button:hover { background: #218838; }
+        .controls { font-size: 12px; color: #ccc; margin-top: 10px; }
+    </style>
+    <script src="https://cloudflare.com"></script>
+    <script src="https://unpkg.com"></script>
+</head>
+<body>
+    <div id="crosshair"></div>
+    <div id="ui">
+        <div><strong>HP:</strong> <span id="hp">100</span> | <strong>Bots Alive:</strong> <span id="botCount">5</span></div>
+        <div><strong>Your ID:</strong> <span id="myId">Connecting...</span></div>
+        <div>
+            <input type="text" id="joinId" placeholder="Friend's ID">
+            <button onclick="connectToPeer()">Join Friend</button>
+        </div>
+        <div class="controls">
+            Click screen to lock mouse<br>
+            <strong>WASD:</strong> Move | <strong>Space:</strong> Jump<br>
+            <strong>Left Click:</strong> Shoot | <strong>Q:</strong> Build Wall | <strong>E:</strong> Build Ramp
+        </div>
+    </div>
+
+    <script>
+        // --- 1. SCENE & RENDERER SETUP ---
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x87CEEB);
+        scene.fog = new THREE.Fog(0x87CEEB, 20, 150);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        // Lighting
+        const light = new THREE.DirectionalLight(0xffffff, 1);
+        light.position.set(50, 100, 50);
+        scene.add(light);
+        scene.add(new THREE.AmbientLight(0x404040));
+
+        // Ground
+        const ground = new THREE.Mesh(
+            new THREE.PlaneGeometry(300, 300),
+            new THREE.MeshLambertMaterial({ color: 0x3b7a57 })
+        );
+        ground.rotation.x = -Math.PI / 2;
+        scene.add(ground);
+
+        // --- 2. PLAYER & CONTROLS ---
+        const player = new THREE.Mesh(
+            new THREE.BoxGeometry(1, 2, 1),
+            new THREE.MeshLambertMaterial({ color: 0x007bff })
+        );
+        player.position.y = 1;
+        scene.add(player);
+
+        let hp = 100;
+        let velocityY = 0;
+        let canJump = true;
+        let yaw = 0, pitch = 0;
+        const keys = {};
+        const colliders = []; // Walls & Ramps
+
+        document.addEventListener('keydown', e => {
+            keys[e.code] = true;
+            if (e.code === 'KeyQ') buildStructure('wall');
+            if (e.code === 'KeyE') buildStructure('ramp');
+        });
+        document.addEventListener('keyup', e => keys[e.code] = false);
+
+        renderer.domElement.addEventListener('click', () => {
+            if (document.pointerLockElement !== renderer.domElement) {
+                renderer.domElement.requestPointerLock();
+            } else {
+                shoot();
+            }
+        });
+
+        document.addEventListener('mousemove', e => {
+            if (document.pointerLockElement === renderer.domElement) {
+                yaw -= e.movementX * 0.002;
+                pitch = Math.max(-0.5, Math.min(0.8, pitch - e.movementY * 0.002));
+            }
+        });
+
+        // --- 3. GRID-BASED BUILDING SYSTEM ---
+        const GRID_SIZE = 4;
+        function buildStructure(type, customPos = null, customRot = null, broadcast = true) {
+            const forward = new THREE.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw));
+            const targetPos = customPos || player.position.clone().add(forward.multiplyScalar(4));
+            
+            // Snap to grid
+            const snapX = Math.round(targetPos.x / GRID_SIZE) * GRID_SIZE;
+            const snapY = Math.max(2, Math.round(targetPos.y / GRID_SIZE) * GRID_SIZE);
+            const snapZ = Math.round(targetPos.z / GRID_SIZE) * GRID_SIZE;
+            const rotY = customRot !== null ? customRot : Math.round(yaw / (Math.PI / 2)) * (Math.PI / 2);
+
+            let mesh;
+            if (type === 'wall') {
+                mesh = new THREE.Mesh(
+                    new THREE.BoxGeometry(GRID_SIZE, GRID_SIZE, 0.3),
+                    new THREE.MeshLambertMaterial({ color: 0xd2b48c })
+                );
+            } else {
+                mesh = new THREE.Mesh(
+                    new THREE.BoxGeometry(GRID_SIZE, 0.3, GRID_SIZE * 1.4),
+                    new THREE.MeshLambertMaterial({ color: 0xc19a6b })
+                );
+                mesh.rotation.x = Math.PI / 4;
+            }
+
+            mesh.position.set(snapX, snapY, snapZ);
+            mesh.rotation.y = rotY;
+            scene.add(mesh);
+            colliders.push(mesh);
+
+            if (broadcast && conn && conn.open) {
+                conn.send({ type: 'build', structType: type, pos: { x: snapX, y: snapY, z: snapZ }, rot: rotY });
+            }
+        }
+
+        // --- 4. SHOOTING & PROJECTILES ---
+        const bullets = [];
+        function shoot(origin = null, dir = null, isEnemy = false) {
+            const bullet = new THREE.Mesh(
+                new THREE.SphereGeometry(0.15),
+                new THREE.MeshBasicMaterial({ color: isEnemy ? 0xff0000 : 0xffff00 })
+            );
+            
+            if (origin && dir) {
+                bullet.position.copy(origin);
+                bullet.userData = { vel: dir.clone().multiplyScalar(1.5), isEnemy };
+            } else {
+                bullet.position.copy(player.position).add(new THREE.Vector3(0, 0.5, 0));
+                const shootDir = new THREE.Vector3(-Math.sin(yaw), pitch, -Math.cos(yaw)).normalize();
+                bullet.userData = { vel: shootDir.multiplyScalar(1.5), isEnemy: false };
+                if (conn && conn.open) {
+                    conn.send({ type: 'shoot', pos: bullet.position, dir: bullet.userData.vel });
+                }
+            }
+            scene.add(bullet);
+            bullets.push(bullet);
+        }
+
+        // --- 5. AI BOTS ---
+        const bots = [];
+        for (let i = 0; i < 5; i++) {
+            const bot = new THREE.Mesh(
+                new THREE.BoxGeometry(1, 2, 1),
+                new THREE.MeshLambertMaterial({ color: 0xdc3545 })
+            );
+            bot.position.set((Math.random() - 0.5) * 80, 1, (Math.random() - 0.5) * 80);
+            bot.userData = { hp: 100, timer: Math.random() * 100, dir: new THREE.Vector3() };
+            scene.add(bot);
+            bots.push(bot);
+        }
+
+        // --- 6. PEER-TO-PEER MULTIPLAYER (PEERJS) ---
+        const peer = new Peer();
+        let conn = null;
+        const remotePlayer = new THREE.Mesh(
+            new THREE.BoxGeometry(1, 2, 1),
+            new THREE.MeshLambertMaterial({ color: 0x28a745 })
+        );
+        remotePlayer.visible = false;
+        scene.add(remotePlayer);
+
+        peer.on('open', id => document.getElementById('myId').innerText = id);
+        peer.on('connection', connection => {
+            conn = connection;
+            setupConnection();
+        });
+
+        function connectToPeer() {
+            const friendId = document.getElementById('joinId').value;
+            if (!friendId) return;
+            conn = peer.connect(friendId);
+            setupConnection();
+        }
+
+        function setupConnection() {
+            remotePlayer.visible = true;
+            conn.on('data', data => {
+                if (data.type === 'move') {
+                    remotePlayer.position.set(data.x, data.y, data.z);
+                    remotePlayer.rotation.y = data.yaw;
+                } else if (data.type === 'build') {
+                    buildStructure(data.structType, new THREE.Vector3(data.pos.x, data.pos.y, data.pos.z), data.rot, false);
+                } else if (data.type === 'shoot') {
+                    shoot(new THREE.Vector3(data.pos.x, data.pos.y, data.pos.z), new THREE.Vector3(data.dir.x, data.dir.y, data.dir.z), true);
+                }
+            });
+        }
+
+        // --- 7. GAME LOOP ---
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // Player Movement
+            const speed = 0.25;
+            const forward = new THREE.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw));
+            const right = new THREE.Vector3(Math.cos(yaw), 0, -Math.sin(yaw));
+
+            if (keys['KeyW']) player.position.addScaledVector(forward, speed);
+            if (keys['KeyS']) player.position.addScaledVector(forward, -speed);
+            if (keys['KeyA']) player.position.addScaledVector(right, -speed);
+            if (keys['KeyD']) player.position.addScaledVector(right, speed);
+
+            if (keys['Space'] && canJump) {
+                velocityY = 0.35;
+                canJump = false;
+            }
+
+            velocityY -= 0.015; // Gravity
+            player.position.y += velocityY;
+            if (player.position.y <= 1) {
+                player.position.y = 1;
+                velocityY = 0;
+                canJump = true;
+            }
+
+            player.rotation.y = yaw;
+
+            // Third-person camera follow
+            const camOffset = new THREE.Vector3(Math.sin(yaw) * 6, 3.5 - pitch * 4, Math.cos(yaw) * 6);
+            camera.position.copy(player.position).add(camOffset);
